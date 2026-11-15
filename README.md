@@ -22,10 +22,10 @@ Et voilà ! Vous pouvez retourner sur la VOD et recharger la page : le chat devr
     <td align="center"><strong>Mobile + Recherche</strong></td>
   </tr>
   <tr>
-    <td><img src="./asset/desktop%20%3A%20chat.png" alt="Chat affiché à côté d'une vidéo YouTube sur ordinateur"></td>
-    <td><img src="./asset/mobile%20%3A%20recherche.png" alt="Recherche dans le chat sur mobile"></td>
+    <td><img src="./asset/desktopchat.webp" alt="Chat affiché à côté d'une vidéo YouTube sur ordinateur"></td>
+    <td><img src="./asset/mobilerecherche.webp" alt="Recherche dans le chat sur mobile"></td>
   </tr>
 </table>
 
 > [!NOTE]
-> Le chat accessible via le script est uniquement disponible pour les VOD publiées à partir du 14/11/26. Pour accéder au chat des VOD antérieures, il faut utiliser les sous-titres de la vidéo.
+> Les chats des VOD antérieures au 14/11/26 n'ont pas d'émoticônes ni de badges.

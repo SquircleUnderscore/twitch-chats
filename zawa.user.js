@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zawa Chat Sync for YouTube
-// @version      2.0.1
+// @version      2.1.0
 // @description  Rajoute le chat Twitch au VOD communautaire
 // @author       R1 & SQR
 // @match        https://www.youtube.com/*
@@ -31,7 +31,7 @@
     '#tw-chat-panel.tw-hidden,#tw-chat-panel .tw-hidden{display:none!important}',
     '#tw-chat-panel.tw-collapsed{min-height:0!important;height:auto!important}',
     '#tw-chat-panel.tw-collapsed .tw-toolbar{border-bottom:none}',
-    '#tw-chat-panel.tw-collapsed .tw-subbar,#tw-chat-panel.tw-collapsed .tw-messages{display:none!important}',
+    '#tw-chat-panel.tw-collapsed .tw-subbar,#tw-chat-panel.tw-collapsed .tw-fallback-note,#tw-chat-panel.tw-collapsed .tw-messages{display:none!important}',
     '#tw-chat-panel .tw-toolbar{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;background:#18181b;border-bottom:1px solid var(--tw-border);flex-shrink:0;gap:8px;cursor:pointer}',
     '#tw-chat-panel.tw-mobile .tw-toolbar{padding:8px 10px}',
     '#tw-chat-panel .tw-toolbar-title{font-size:13px;font-weight:600;color:#efeff1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}',
@@ -48,6 +48,10 @@
     '#tw-chat-panel .tw-subbar-btn:hover{background:#46464e}',
     '#tw-chat-panel #tw-offset-input{flex:0 0 76px;text-align:center;font-variant-numeric:tabular-nums}',
     '#tw-chat-panel #tw-search-count{font-size:11px;color:#888;white-space:nowrap}',
+    '#tw-chat-panel .tw-fallback-note{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;background:#1a1a1f;border-bottom:1px solid var(--tw-border);color:#a0a0ab;font-size:11px;line-height:1.35;flex-shrink:0}',
+    '#tw-chat-panel .tw-fallback-text{min-width:0;flex:1}',
+    '#tw-chat-panel .tw-fallback-close{background:none;border:none;color:#888;cursor:pointer;font-size:13px;line-height:1;padding:2px 4px;border-radius:3px;flex-shrink:0}',
+    '#tw-chat-panel .tw-fallback-close:hover{color:#efeff1;background:rgba(255,255,255,.08)}',
     '#tw-chat-panel .tw-messages{flex:1;overflow-y:auto;padding:6px 0;user-select:text;scrollbar-width:none;-ms-overflow-style:none;overflow-anchor:none}',
     '#tw-chat-panel .tw-messages::-webkit-scrollbar{display:none}',
     '#tw-chat-panel .tw-msg{padding:3px 10px;font-size:13px;line-height:1.5;word-wrap:break-word;overflow-wrap:break-word;cursor:pointer;transition:background .1s}',
@@ -121,7 +125,7 @@
     return svg;
   }
 
-  // Badge CDN 
+  // Badge CDN
   function badgeKey(setId, version) {
     return (setId || '') + '_' + (version || '');
   }
@@ -204,7 +208,7 @@
     if (updated) refreshBadgesInDom();
   }
 
-  // Formatting & Rendering 
+  // Formatting & Rendering
   function nameColor(name) {
     if (!name) return '#888';
     let h = 0;
@@ -411,7 +415,7 @@
     return div;
   }
 
-  // Load & Clear Chat 
+  // Load & Clear Chat
   function loadChat(data) {
     const isVod = Array.isArray(data?.comments);
     const rawList = isVod ? data.comments : (Array.isArray(data?.messages) ? data.messages : null);
@@ -522,8 +526,9 @@
       }
     }
 
-    const detectedChannel = data.channel || data.channel_name || '';
-    if (detectedChannel) fetchBadges(detectedChannel);
+    const detectedChannel = data.channel || data.channel_name || (currentVideoId ? detectStreamerFromDesc(currentVideoId) : '') || '';
+    if (detectedChannel && !data._isSubtitleFallback) fetchBadges(detectedChannel);
+    panelEl?.querySelector('.tw-fallback-note')?.classList.toggle('tw-hidden', !data._isSubtitleFallback);
     updateToolbarHeader(detectedChannel || 'Twitch Chat', allMessages.length);
 
     if (searchQuery) {
@@ -552,6 +557,7 @@
     shownIndex = 0;
     lastVideoTime = -1;
     hideReplyTip();
+    panelEl?.querySelector('.tw-fallback-note')?.classList.add('tw-hidden');
     resetSearchState();
     updateToolbarHeader('Twitch Chat', 0);
     showEmptyState(emptyMsg);
@@ -578,7 +584,9 @@
 
   // Panel Injection
   function isElementVisible(el) {
-    return Boolean(el && el.offsetParent !== null && el.getBoundingClientRect().width > 150);
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 150 && getComputedStyle(el).display !== 'none';
   }
 
   function findInsertionPoint() {
@@ -708,6 +716,19 @@
     nudgePlusBtn.textContent = '+1s';
     syncRow.appendChild(nudgePlusBtn);
 
+    const fallbackNote = document.createElement('div');
+    fallbackNote.className = 'tw-fallback-note tw-hidden';
+    const fallbackText = document.createElement('span');
+    fallbackText.className = 'tw-fallback-text';
+    fallbackText.textContent = 'Le chat complet n\'est pas disponible. La VOD a été publiée avant le système de sauvegarde complet (pas de badges ni d\'emotes).';
+    fallbackNote.appendChild(fallbackText);
+    const fallbackCloseBtn = document.createElement('button');
+    fallbackCloseBtn.className = 'tw-fallback-close';
+    fallbackCloseBtn.textContent = '\u2715';
+    fallbackCloseBtn.title = 'Fermer ce message';
+    fallbackCloseBtn.addEventListener('click', () => fallbackNote.classList.add('tw-hidden'));
+    fallbackNote.appendChild(fallbackCloseBtn);
+
     const msgs = document.createElement('div');
     msgs.className = 'tw-messages';
 
@@ -722,6 +743,7 @@
     panel.appendChild(toolbar);
     panel.appendChild(searchRow);
     panel.appendChild(syncRow);
+    panel.appendChild(fallbackNote);
     panel.appendChild(msgs);
     panel.appendChild(replyTip);
 
@@ -928,6 +950,209 @@
     });
   }
 
+  // Subtitle Chat Fallback
+  function decodeHtmlEntities(str) {
+    const map = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'", nbsp: ' ' };
+    return str.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z0-9]+);/g, (m, ent) => {
+      if (map[ent]) return map[ent];
+      const cp = ent.startsWith('#x')
+        ? parseInt(ent.slice(2), 16)
+        : (ent.startsWith('#') ? parseInt(ent.slice(1), 10) : -1);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    });
+  }
+
+  function parseSubtitlePayload(text) {
+    if (!text) return [];
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith('{')) {
+      try {
+        const json = JSON.parse(trimmed);
+        if (Array.isArray(json?.events)) {
+          const cues = [];
+          for (const ev of json.events) {
+            if (!Array.isArray(ev.segs) || ev.tStartMs == null) continue;
+            const raw = ev.segs.map(s => s.utf8 || '').join('');
+            const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            if (lines.length === 0) continue;
+            const startSec = ev.tStartMs / 1000;
+            cues.push({ startSec, endSec: startSec + (ev.dDurationMs || 0) / 1000, lines });
+          }
+          return cues;
+        }
+      } catch {}
+    }
+
+    const cues = [];
+    const parseXml = (re, msScale) => {
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const startSec = parseFloat(m[1]) / msScale;
+        const dur = m[2] ? parseFloat(m[2]) / msScale : 0;
+        const raw = decodeHtmlEntities(m[3].replace(/<[^>]+>/g, ''));
+        const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        if (!isNaN(startSec) && lines.length > 0) {
+          cues.push({ startSec, endSec: startSec + (isNaN(dur) ? 0 : dur), lines });
+        }
+      }
+    };
+    parseXml(/<text\s+[^>]*start="([^"]+)"(?:[^>]*dur="([^"]+)")?[^>]*>([\s\S]*?)<\/text>/g, 1);
+    if (cues.length === 0) {
+      parseXml(/<p\s+[^>]*t="([^"]+)"(?:[^>]*d="([^"]+)")?[^>]*>([\s\S]*?)<\/p>/g, 1000);
+    }
+    return cues;
+  }
+
+  function cuesToVodComments(cues) {
+    cues.sort((a, b) => a.startSec - b.startSec);
+    const comments = [];
+    let prevLines = [];
+    let prevEnd = -1;
+    let chatLineCount = 0;
+    let totalCount = 0;
+
+    for (const cue of cues) {
+      let overlap = 0;
+      if (cue.startSec <= prevEnd + 1.5) {
+        const maxK = Math.min(prevLines.length, cue.lines.length);
+        for (let k = maxK; k >= 1; k--) {
+          let match = true;
+          for (let i = 0; i < k; i++) {
+            if (prevLines[prevLines.length - k + i] !== cue.lines[i]) {
+              match = false;
+              break;
+            }
+          }
+          if (match) {
+            overlap = k;
+            break;
+          }
+        }
+      }
+
+      for (let i = overlap; i < cue.lines.length; i++) {
+        const line = cue.lines[i];
+        totalCount++;
+        const m = line.match(/^([^:]{1,32}):\s+(.+)$/);
+        let author = 'Chat';
+        let body = line;
+        if (m && !/^https?$/i.test(m[1])) {
+          author = m[1].trim();
+          body = m[2];
+          chatLineCount++;
+        }
+        comments.push({
+          _id: 'sub_' + comments.length,
+          content_offset_seconds: cue.startSec,
+          commenter: { display_name: author },
+          message: { body }
+        });
+      }
+
+      prevLines = cue.lines;
+      prevEnd = cue.endSec;
+    }
+
+    if (totalCount === 0 || chatLineCount < Math.min(3, totalCount) || chatLineCount / totalCount < 0.3) {
+      return null;
+    }
+    return comments;
+  }
+
+  async function fetchCaptionCuesFromUrl(rawUrl) {
+    if (!rawUrl) return null;
+    const u = new URL(rawUrl, location.origin);
+    const sameOriginBase = location.origin + u.pathname + u.search;
+    const variants = sameOriginBase.includes('fmt=')
+      ? [sameOriginBase]
+      : [sameOriginBase + '&fmt=json3', sameOriginBase];
+
+    for (const url of variants) {
+      try {
+        const res = await fetch(url, { credentials: 'same-origin' });
+        if (!res.ok) continue;
+        const text = await res.text();
+        if (!text) continue;
+        const cues = parseSubtitlePayload(text);
+        if (cues.length > 0) return cues;
+      } catch {}
+    }
+    return null;
+  }
+
+  async function fetchAndroidCaptionTracks(videoId) {
+    try {
+      const res = await fetch(location.origin + '/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        credentials: 'omit',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          context: { client: { clientName: 'ANDROID', clientVersion: '20.10.38' } },
+          videoId
+        })
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function pickManualTrack(tracks) {
+    if (!Array.isArray(tracks) || tracks.length === 0) return null;
+    const manual = tracks.filter(t => t.kind !== 'asr' && t.baseUrl);
+    if (manual.length === 0) return null;
+    return manual.find(t => (t.languageCode || '').startsWith('fr')) || manual[0];
+  }
+
+  async function trySubtitleFallback(videoId) {
+    const pageTracks = getCaptionTracks(videoId);
+    if (Array.isArray(pageTracks) && !pickManualTrack(pageTracks)) {
+      showEmptyState('Aucun chat associe a cette video.');
+      return;
+    }
+
+    showEmptyState('Recherche des sous-titres chat...');
+    let cues = null;
+
+    try {
+      const perfUrls = performance.getEntriesByType('resource')
+        .map(e => e.name)
+        .filter(n => n.includes('/api/timedtext') && n.includes('v=' + videoId) && !n.includes('kind=asr'));
+      for (let i = perfUrls.length - 1; i >= 0; i--) {
+        cues = await fetchCaptionCuesFromUrl(perfUrls[i]);
+        if (cues) break;
+      }
+    } catch {}
+    if (getVideoId() !== videoId) return;
+
+    if (!cues) {
+      const androidTracks = await fetchAndroidCaptionTracks(videoId);
+      if (getVideoId() !== videoId) return;
+      const track = pickManualTrack(androidTracks);
+      if (track) cues = await fetchCaptionCuesFromUrl(track.baseUrl);
+    }
+    if (getVideoId() !== videoId) return;
+
+    if (!cues) {
+      const webTrack = pickManualTrack(pageTracks);
+      if (webTrack) cues = await fetchCaptionCuesFromUrl(webTrack.baseUrl);
+    }
+    if (getVideoId() !== videoId) return;
+
+    const comments = cues ? cuesToVodComments(cues) : null;
+    if (comments) {
+      loadChat({
+        channel: detectStreamerFromDesc(videoId),
+        _isSubtitleFallback: true,
+        comments
+      });
+    } else {
+      showEmptyState('Aucun chat associe a cette video.');
+    }
+  }
+
   // Detection chaine
   function getVideoId() {
     if (!isWatchPage()) return null;
@@ -946,18 +1171,21 @@
   }
 
   function extractBalancedJson(str, startIdx) {
+    const open = str[startIdx];
+    const close = open === '[' ? ']' : '}';
+    if (open !== '{' && open !== '[') return null;
     let depth = 0;
     let inStr = false;
     let esc = false;
-    const limit = Math.min(str.length, startIdx + 80000);
+    const limit = Math.min(str.length, startIdx + 100000);
     for (let i = startIdx; i < limit; i++) {
       const ch = str[i];
       if (esc) { esc = false; continue; }
       if (ch === '\\') { esc = true; continue; }
       if (ch === '"') { inStr = !inStr; continue; }
       if (inStr) continue;
-      if (ch === '{') depth++;
-      else if (ch === '}' && --depth === 0) return str.slice(startIdx, i + 1);
+      if (ch === open) depth++;
+      else if (ch === close && --depth === 0) return str.slice(startIdx, i + 1);
     }
     return null;
   }
@@ -969,24 +1197,33 @@
       if (!res.ok) return false;
       const html = await res.text();
 
-      let raw = null;
+      let rawVd = null;
+      let rawTracks = null;
       const plainIdx = html.indexOf('"videoDetails":{');
       if (plainIdx !== -1) {
-        raw = extractBalancedJson(html, plainIdx + '"videoDetails":'.length);
+        rawVd = extractBalancedJson(html, plainIdx + '"videoDetails":'.length);
+        const trIdx = html.indexOf('"captionTracks":[');
+        if (trIdx !== -1) rawTracks = extractBalancedJson(html, trIdx + '"captionTracks":'.length);
       } else {
+        const unesc = s => s.replace(/\\(?:x([0-9a-fA-F]{2})|\\|')/g, (m, hex) => (hex ? String.fromCharCode(parseInt(hex, 16)) : m[1]));
         const escIdx = html.indexOf('\\x22videoDetails\\x22:\\x7b');
         if (escIdx !== -1) {
-          const decoded = html
-            .slice(escIdx + '\\x22videoDetails\\x22:'.length, escIdx + 120000)
-            .replace(/\\(?:x([0-9a-fA-F]{2})|\\|')/g, (_, hex) => (hex ? String.fromCharCode(parseInt(hex, 16)) : _[1]));
-          raw = extractBalancedJson(decoded, 0);
+          rawVd = extractBalancedJson(unesc(html.slice(escIdx + '\\x22videoDetails\\x22:'.length, escIdx + 140000)), 0);
+        }
+        const escTrIdx = html.indexOf('\\x22captionTracks\\x22:\\x5b');
+        if (escTrIdx !== -1) {
+          rawTracks = extractBalancedJson(unesc(html.slice(escTrIdx + '\\x22captionTracks\\x22:'.length, escTrIdx + 30000)), 0);
         }
       }
 
-      if (raw) {
-        const vd = JSON.parse(raw);
+      if (rawVd) {
+        const vd = JSON.parse(rawVd);
         if (vd?.videoId === videoId) {
-          navDetailsCache[videoId] = vd;
+          let captionTracks = null;
+          if (rawTracks) {
+            try { captionTracks = JSON.parse(rawTracks); } catch {}
+          }
+          navDetailsCache[videoId] = { videoDetails: vd, captionTracks };
           return true;
         }
       }
@@ -996,59 +1233,74 @@
     return false;
   }
 
-  function getVideoDetailSources(videoId) {
+  function getPlayerResponseSources(videoId) {
     const sources = [];
     if (navDetailsCache[videoId]) sources.push(navDetailsCache[videoId]);
+    const pushPr = (pr) => {
+      if (pr?.videoDetails?.videoId === videoId) {
+        sources.push({
+          videoDetails: pr.videoDetails,
+          captionTracks: pr.captions?.playerCaptionsTracklistRenderer?.captionTracks || null,
+          ownerProfileUrl: pr.microformat?.playerMicroformatRenderer?.ownerProfileUrl || ''
+        });
+      }
+    };
     try {
       const player = document.querySelector('#movie_player');
-      const pr = (player?.wrappedJSObject || player)?.getPlayerResponse?.();
-      if (pr?.videoDetails?.videoId === videoId) sources.push(pr.videoDetails);
+      pushPr((player?.wrappedJSObject || player)?.getPlayerResponse?.());
     } catch {}
     try {
       const flexy = document.querySelector('ytd-watch-flexy');
-      const flexyVd = (flexy?.wrappedJSObject || flexy)?.playerData?.videoDetails;
-      if (flexyVd?.videoId === videoId) sources.push(flexyVd);
+      pushPr((flexy?.wrappedJSObject || flexy)?.playerData);
     } catch {}
     try {
       const pageWin = window.wrappedJSObject || window;
-      const initVd = pageWin.ytInitialPlayerResponse?.videoDetails;
-      if (initVd?.videoId === videoId) sources.push(initVd);
+      pushPr(pageWin.ytInitialPlayerResponse);
     } catch {}
     return sources;
   }
 
+  function getCaptionTracks(videoId) {
+    for (const s of getPlayerResponseSources(videoId)) {
+      if (Array.isArray(s.captionTracks)) return s.captionTracks;
+    }
+    return null;
+  }
+
   function getChannelCandidates(videoId) {
     const candidates = [];
-    for (const vd of getVideoDetailSources(videoId)) {
-      if (vd.channelId) candidates.push(vd.channelId);
-      if (vd.author) candidates.push(vd.author);
+    for (const s of getPlayerResponseSources(videoId)) {
+      if (s.videoDetails?.channelId) candidates.push(s.videoDetails.channelId);
+      if (s.videoDetails?.author) candidates.push(s.videoDetails.author);
+      if (s.ownerProfileUrl) candidates.push(s.ownerProfileUrl);
     }
     const ownerSelectors = isMobile
       ? 'ytm-slim-owner-renderer a[href], ytm-channel-bar-renderer a[href]'
       : 'ytd-watch-metadata #owner a[href]';
-    for (const a of document.querySelectorAll(ownerSelectors)) {
+    const ownerLinks = document.querySelectorAll(ownerSelectors);
+    for (const a of ownerLinks) {
       const href = a.getAttribute('href') || '';
       const txt = a.textContent.trim();
       if (href) candidates.push(href);
       if (txt) candidates.push(txt);
     }
-    return candidates.map(cleanChannelStr).filter(Boolean);
+    return {
+      candidates: candidates.map(cleanChannelStr).filter(Boolean),
+      hasDomOwner: ownerLinks.length > 0
+    };
   }
 
   function isMyChannel(videoId) {
-    const candidates = getChannelCandidates(videoId);
-    if (candidates.length === 0) return null;
-
-    const matched = candidates.includes('squircleunderscore');
-    if (!matched) {
-      console.log('[TwChat] Chaine ignoree:', candidates, 'attendu:', ['squircleunderscore']);
-    }
-    return matched;
+    const { candidates, hasDomOwner } = getChannelCandidates(videoId);
+    if (candidates.includes('squircleunderscore')) return true;
+    if (!hasDomOwner) return null;
+    console.log('[TwChat] Chaine ignoree:', candidates, 'attendu: squircleunderscore');
+    return false;
   }
 
   function getFullDescription(videoId) {
-    for (const vd of getVideoDetailSources(videoId)) {
-      if (vd.shortDescription) return vd.shortDescription;
+    for (const s of getPlayerResponseSources(videoId)) {
+      if (s.videoDetails?.shortDescription) return s.videoDetails.shortDescription;
     }
     if (isMobile) {
       return (
@@ -1064,6 +1316,12 @@
     );
   }
 
+  function detectStreamerFromDesc(videoId) {
+    const desc = getFullDescription(videoId);
+    const m = desc.match(/streamer[ \t*_~]*(?:[:\-][ \t*_~]*)?([A-Za-z0-9_]+)/i);
+    return m ? m[1] : '';
+  }
+
   function runAutoDetect(videoId, attempts = 25) {
     if (detectTimer) {
       clearTimeout(detectTimer);
@@ -1077,7 +1335,7 @@
         if (attempts > 0) detectTimer = setTimeout(() => runAutoDetect(videoId, attempts - 1), 400);
         return;
       }
-    } else if (getVideoDetailSources(videoId).length === 0) {
+    } else if (getPlayerResponseSources(videoId).length === 0) {
       if (!mobileFetchStarted.has(videoId)) {
         mobileFetchStarted.add(videoId);
         fetchMobileVideoDetails(videoId).then((found) => {
@@ -1113,6 +1371,7 @@
 
     const desc = getFullDescription(videoId);
     const match = desc.match(/\[TwChat:([^\]]+)\]/);
+    const hasFullPlayerDesc = getPlayerResponseSources(videoId).some(s => Boolean(s.videoDetails?.shortDescription));
 
     if (match) {
       fetchedForVideoId = videoId;
@@ -1121,10 +1380,11 @@
         ? ref
         : 'https://github.com/SquircleUnderscore/twitch-chats/releases/download/' + ref;
       fetchChatUrl(chatUrl);
-    } else if (attempts > 10) {
+    } else if (!hasFullPlayerDesc && attempts > 15) {
       detectTimer = setTimeout(() => runAutoDetect(videoId, attempts - 1), 500);
     } else {
-      showEmptyState('Aucun chat associe a cette video.');
+      fetchedForVideoId = videoId;
+      trySubtitleFallback(videoId);
     }
   }
 
@@ -1268,7 +1528,7 @@
 
   // YouTube SPA navigation
   function isWatchPage() {
-    return location.pathname === '/watch' && location.search.includes('v=');
+    return location.pathname === '/watch' && Boolean(new URLSearchParams(location.search).get('v'));
   }
 
   function handleNavigation() {
@@ -1306,8 +1566,14 @@
   }
 
   function onNavEvent(e) {
-    const vd = e?.detail?.response?.playerResponse?.videoDetails || e?.detail?.playerResponse?.videoDetails;
-    if (vd?.videoId) navDetailsCache[vd.videoId] = vd;
+    const pr = e?.detail?.response?.playerResponse || e?.detail?.playerResponse;
+    if (pr?.videoDetails?.videoId) {
+      navDetailsCache[pr.videoDetails.videoId] = {
+        videoDetails: pr.videoDetails,
+        captionTracks: pr.captions?.playerCaptionsTracklistRenderer?.captionTracks || null,
+        ownerProfileUrl: pr.microformat?.playerMicroformatRenderer?.ownerProfileUrl || ''
+      };
+    }
     setTimeout(handleNavigation, 200);
   }
 
