@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zawa Chat Sync for YouTube
-// @version      2.0.0
+// @version      2.0.1
 // @description  Rajoute le chat Twitch au VOD communautaire
 // @author       R1 & SQR
 // @match        https://www.youtube.com/*
@@ -90,13 +90,12 @@
 
   let panelEl = null;
   let currentVideoId = null;
+  let lastHref = '';
   let panelAllowed = false;
   let fetchedForVideoId = null;
   let detectTimer = null;
-  let mutationTimer = null;
-  let lastSyncTick = 0;
   const navDetailsCache = {};
-  const mobileFetchedIds = new Set();
+  const mobileFetchStarted = new Set();
 
   let isCollapsed = false;
   let isSearchOpen = false;
@@ -946,46 +945,75 @@
       .replace(/^@/, '');
   }
 
+  function extractBalancedJson(str, startIdx) {
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    const limit = Math.min(str.length, startIdx + 80000);
+    for (let i = startIdx; i < limit; i++) {
+      const ch = str[i];
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') { inStr = !inStr; continue; }
+      if (inStr) continue;
+      if (ch === '{') depth++;
+      else if (ch === '}' && --depth === 0) return str.slice(startIdx, i + 1);
+    }
+    return null;
+  }
+
   async function fetchMobileVideoDetails(videoId) {
-    if (navDetailsCache[videoId] || mobileFetchedIds.has(videoId)) return;
-    mobileFetchedIds.add(videoId);
+    if (navDetailsCache[videoId]) return true;
     try {
       const res = await fetch('/watch?v=' + encodeURIComponent(videoId), { credentials: 'same-origin' });
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const html = await res.text();
-      const marker = '"videoDetails":{';
-      const idx = html.indexOf(marker);
-      if (idx === -1) return;
-      const start = idx + '"videoDetails":'.length;
-      let depth = 0;
-      let inStr = false;
-      let esc = false;
-      let end = -1;
-      for (let i = start; i < html.length && i < start + 60000; i++) {
-        const ch = html[i];
-        if (esc) { esc = false; continue; }
-        if (ch === '\\') { esc = true; continue; }
-        if (ch === '"') { inStr = !inStr; continue; }
-        if (inStr) continue;
-        if (ch === '{') depth++;
-        else if (ch === '}' && --depth === 0) { end = i + 1; break; }
+
+      let raw = null;
+      const plainIdx = html.indexOf('"videoDetails":{');
+      if (plainIdx !== -1) {
+        raw = extractBalancedJson(html, plainIdx + '"videoDetails":'.length);
+      } else {
+        const escIdx = html.indexOf('\\x22videoDetails\\x22:\\x7b');
+        if (escIdx !== -1) {
+          const decoded = html
+            .slice(escIdx + '\\x22videoDetails\\x22:'.length, escIdx + 120000)
+            .replace(/\\(?:x([0-9a-fA-F]{2})|\\|')/g, (_, hex) => (hex ? String.fromCharCode(parseInt(hex, 16)) : _[1]));
+          raw = extractBalancedJson(decoded, 0);
+        }
       }
-      if (end !== -1) {
-        const vd = JSON.parse(html.slice(start, end));
-        if (vd?.videoId === videoId) navDetailsCache[videoId] = vd;
+
+      if (raw) {
+        const vd = JSON.parse(raw);
+        if (vd?.videoId === videoId) {
+          navDetailsCache[videoId] = vd;
+          return true;
+        }
       }
     } catch (e) {
       console.warn('[TwChat] mobile videoDetails fetch failed:', e);
     }
+    return false;
   }
 
   function getVideoDetailSources(videoId) {
     const sources = [];
     if (navDetailsCache[videoId]) sources.push(navDetailsCache[videoId]);
-    const flexyVd = document.querySelector('ytd-watch-flexy')?.playerData?.videoDetails;
-    if (flexyVd?.videoId === videoId) sources.push(flexyVd);
-    const initVd = window.ytInitialPlayerResponse?.videoDetails;
-    if (initVd?.videoId === videoId) sources.push(initVd);
+    try {
+      const player = document.querySelector('#movie_player');
+      const pr = (player?.wrappedJSObject || player)?.getPlayerResponse?.();
+      if (pr?.videoDetails?.videoId === videoId) sources.push(pr.videoDetails);
+    } catch {}
+    try {
+      const flexy = document.querySelector('ytd-watch-flexy');
+      const flexyVd = (flexy?.wrappedJSObject || flexy)?.playerData?.videoDetails;
+      if (flexyVd?.videoId === videoId) sources.push(flexyVd);
+    } catch {}
+    try {
+      const pageWin = window.wrappedJSObject || window;
+      const initVd = pageWin.ytInitialPlayerResponse?.videoDetails;
+      if (initVd?.videoId === videoId) sources.push(initVd);
+    } catch {}
     return sources;
   }
 
@@ -1036,30 +1064,30 @@
     );
   }
 
-  function runAutoDetect(videoId, attempts = 30) {
+  function runAutoDetect(videoId, attempts = 25) {
     if (detectTimer) {
       clearTimeout(detectTimer);
       detectTimer = null;
     }
     if (getVideoId() !== videoId) return;
 
-    if (isMobile) {
-      const initVid = window.ytInitialPlayerResponse?.videoDetails?.videoId;
-      if (!navDetailsCache[videoId] && initVid !== videoId) {
-        fetchMobileVideoDetails(videoId).then(() => {
-          if (getVideoId() === videoId && fetchedForVideoId !== videoId) {
-            runAutoDetect(videoId, Math.max(attempts - 1, 1));
-          }
-        });
-        if (attempts > 25) {
-          detectTimer = setTimeout(() => runAutoDetect(videoId, attempts - 1), 400);
-          return;
-        }
-      }
-    } else {
+    if (!isMobile) {
       const flexyVid = document.querySelector('ytd-watch-flexy')?.getAttribute('video-id');
       if (flexyVid && flexyVid !== videoId) {
         if (attempts > 0) detectTimer = setTimeout(() => runAutoDetect(videoId, attempts - 1), 400);
+        return;
+      }
+    } else if (getVideoDetailSources(videoId).length === 0) {
+      if (!mobileFetchStarted.has(videoId)) {
+        mobileFetchStarted.add(videoId);
+        fetchMobileVideoDetails(videoId).then((found) => {
+          if (found && getVideoId() === videoId && fetchedForVideoId !== videoId) {
+            runAutoDetect(videoId, 15);
+          }
+        });
+      }
+      if (attempts > 20) {
+        detectTimer = setTimeout(() => runAutoDetect(videoId, attempts - 1), 400);
         return;
       }
     }
@@ -1093,14 +1121,14 @@
         ? ref
         : 'https://github.com/SquircleUnderscore/twitch-chats/releases/download/' + ref;
       fetchChatUrl(chatUrl);
-    } else if (attempts > 15) {
+    } else if (attempts > 10) {
       detectTimer = setTimeout(() => runAutoDetect(videoId, attempts - 1), 500);
     } else {
       showEmptyState('Aucun chat associe a cette video.');
     }
   }
 
-  // Fast Sync Engine
+  // ─── Fast Sync Engine ───────────────────────────────────────────────
   function findEndIndex(adjustedTime) {
     let lo = 0;
     let hi = allMessages.length;
@@ -1207,33 +1235,35 @@
       h = inSidebar ? el.clientHeight : Math.min(el.clientHeight, 420);
     }
 
-    if (h > 100 && h !== panelHeight) {
+    if (h > 100 && Math.abs(h - panelHeight) > 4) {
       panelHeight = h;
       panelEl.style.height = h + 'px';
     }
   }
 
-  function syncLoop(now) {
-    if (now - lastSyncTick >= 150) {
-      lastSyncTick = now;
+  function syncTick() {
+    if (location.href !== lastHref) {
+      handleNavigation();
+    }
 
-      if (panelEl && !panelEl.classList.contains('tw-hidden') && !isCollapsed) {
-        resizePanelToVideo();
+    if (panelAllowed && (!panelEl || !panelEl.isConnected)) {
+      injectPanel();
+    }
 
-        if (chatData) {
-          const video = document.querySelector('video');
-          if (video) {
-            const t = video.currentTime;
-            if (!video.paused || Math.abs(t - lastVideoTime) > 0.25) {
-              syncToTime(t, false);
-            }
-            lastVideoTime = t;
+    if (panelEl && !panelEl.classList.contains('tw-hidden') && !isCollapsed) {
+      resizePanelToVideo();
+
+      if (chatData) {
+        const video = document.querySelector('video');
+        if (video) {
+          const t = video.currentTime;
+          if (!video.paused || Math.abs(t - lastVideoTime) > 0.25) {
+            syncToTime(t, false);
           }
+          lastVideoTime = t;
         }
       }
     }
-
-    requestAnimationFrame(syncLoop);
   }
 
   // YouTube SPA navigation
@@ -1242,11 +1272,15 @@
   }
 
   function handleNavigation() {
+    lastHref = location.href;
     if (!isWatchPage()) {
       currentVideoId = null;
       fetchedForVideoId = null;
       panelAllowed = false;
-      if (detectTimer) clearTimeout(detectTimer);
+      if (detectTimer) {
+        clearTimeout(detectTimer);
+        detectTimer = null;
+      }
       clearChat();
       panelEl?.classList.add('tw-hidden');
       return;
@@ -1259,7 +1293,10 @@
       currentVideoId = vid;
       fetchedForVideoId = null;
       panelAllowed = false;
-      if (detectTimer) clearTimeout(detectTimer);
+      if (detectTimer) {
+        clearTimeout(detectTimer);
+        detectTimer = null;
+      }
       clearChat('En attente du chat...');
       panelEl?.classList.add('tw-hidden');
       runAutoDetect(vid);
@@ -1267,14 +1304,6 @@
       injectPanel();
     }
   }
-
-  const navObserver = new MutationObserver(() => {
-    if (mutationTimer) return;
-    mutationTimer = setTimeout(() => {
-      mutationTimer = null;
-      handleNavigation();
-    }, 250);
-  });
 
   function onNavEvent(e) {
     const vd = e?.detail?.response?.playerResponse?.videoDetails || e?.detail?.playerResponse?.videoDetails;
@@ -1293,8 +1322,7 @@
   // Init
   function init() {
     handleNavigation();
-    navObserver.observe(document.body || document.documentElement, { subtree: true, childList: true });
-    requestAnimationFrame(syncLoop);
+    setInterval(syncTick, 200);
   }
 
   if (document.readyState === 'complete' || document.readyState === 'interactive') {
