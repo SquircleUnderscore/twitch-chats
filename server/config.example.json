@@ -17,6 +17,8 @@
   "chapter_poll_seconds": 120,
   "max_hls_duration": "11h",
   "min_recording_bytes": 5242880,
+  "min_free_disk_gb": 20,
+  "critical_free_disk_gb": 5,
   "concat_grace_seconds": 600,
   "max_concat_total_seconds": 37800,
   "streamers": {

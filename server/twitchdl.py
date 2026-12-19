@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ENV_PATH = os.path.join(BASE_DIR, ".env")
@@ -387,15 +387,222 @@ def get_stream_title(streamer, shutdown_event=None):
     return "Live"
 
 
+def check_disk_space(root_dir, cfg, notifier):
+    """Check free disk space under root_dir, alert Discord on low/critical thresholds, and return status."""
+    min_free_gb = float(cfg.get("min_free_disk_gb", 20))
+    critical_free_gb = float(cfg.get("critical_free_disk_gb", 5))
+    try:
+        usage = shutil.disk_usage(root_dir)
+        free_gb = usage.free / (1024 ** 3)
+        total_gb = usage.total / (1024 ** 3)
+    except Exception as e:
+        logging.warning(f"[DiskGuard] Impossible de verifier l'espace disque ({root_dir}) : {e}")
+        return "ok"
+
+    detail = f"Libre : {free_gb:.1f} Go / {total_gb:.1f} Go sur {root_dir}"
+    if free_gb < critical_free_gb:
+        logging.error(f"[DiskGuard] Espace disque CRITIQUE : {detail}")
+        if notifier is not None:
+            notifier.notify_error(
+                "disk_critical",
+                "Stockage",
+                f"Il ne reste presque plus de place sur le disque (moins de {critical_free_gb:.0f} Go). "
+                f"J'ai mis les nouveaux enregistrements en pause pour éviter de saturer le serveur et corrompre des fichiers.",
+                error_detail=detail,
+                cooldown_seconds=1800,
+            )
+        return "critical"
+
+    if free_gb < min_free_gb:
+        logging.warning(f"[DiskGuard] Espace disque faible : {detail}")
+        if notifier is not None:
+            notifier.notify_error(
+                "disk_low",
+                "Stockage",
+                f"L'espace disque passe sous les {min_free_gb:.0f} Go. "
+                f"Les enregistrements continuent pour l'instant, mais pense à vérifier la file d'attente ou faire un peu de ménage.",
+                error_detail=detail,
+                cooldown_seconds=3600,
+            )
+        return "low"
+
+    return "ok"
+
+
+class StreamMediaClock:
+    """Thread-safe media clock that freezes during streamlink ad-filtering pauses."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._started = False
+        self._paused = False
+        self._accumulated = 0.0
+        self._segment_start = 0.0
+        self._pause_started = 0.0
+        self._total_paused = 0.0
+        self._ad_breaks = 0
+
+    def start(self):
+        with self._lock:
+            if not self._started:
+                self._started = True
+                self._segment_start = time.monotonic()
+                if self._paused:
+                    self._pause_started = self._segment_start
+
+    def pause(self):
+        with self._lock:
+            if self._paused:
+                return
+            now = time.monotonic()
+            if self._started:
+                self._accumulated += max(0.0, now - self._segment_start)
+            self._paused = True
+            self._pause_started = now
+            self._ad_breaks += 1
+
+    def resume(self):
+        with self._lock:
+            if not self._paused:
+                return
+            now = time.monotonic()
+            if self._started:
+                self._total_paused += max(0.0, now - self._pause_started)
+            self._paused = False
+            self._segment_start = now
+
+    def is_paused(self):
+        with self._lock:
+            return self._paused
+
+    def elapsed(self):
+        with self._lock:
+            if not self._started:
+                return 0.0
+            if self._paused:
+                return self._accumulated
+            return self._accumulated + max(0.0, time.monotonic() - self._segment_start)
+
+    @property
+    def ad_breaks(self):
+        with self._lock:
+            return self._ad_breaks
+
+    @property
+    def total_paused(self):
+        with self._lock:
+            extra = 0.0
+            if self._started and self._paused:
+                extra = max(0.0, time.monotonic() - self._pause_started)
+            return self._total_paused + extra
+
+
+class TwitchHelixClient:
+    """Official Twitch Helix API client using OAuth2 client_credentials (stdlib only)."""
+
+    TOKEN_URL = "https://id.twitch.tv/oauth2/token"
+    STREAMS_URL = "https://api.twitch.tv/helix/streams"
+
+    def __init__(self, client_id, client_secret):
+        self.client_id = (client_id or "").strip()
+        self.client_secret = (client_secret or "").strip()
+        self._lock = threading.Lock()
+        self._access_token = None
+        self._expires_at = 0.0
+
+    def _get_token(self, force_refresh=False):
+        with self._lock:
+            now = time.monotonic()
+            if not force_refresh and self._access_token and now < self._expires_at:
+                return self._access_token
+
+            form_data = urllib.parse.urlencode({
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "grant_type": "client_credentials",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                self.TOKEN_URL,
+                data=form_data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            token = payload.get("access_token")
+            expires_in = int(payload.get("expires_in", 3600))
+            if not token:
+                raise ValueError(f"Reponse OAuth Twitch Helix invalide : {str(payload)[:200]}")
+            self._access_token = token
+            # Refresh 2 minutes before expiry
+            self._expires_at = now + max(60, expires_in - 120)
+            return self._access_token
+
+    def fetch_streams(self, streamers):
+        """Fetch live status, title, and game_name for all streamers in one Helix request."""
+        if not streamers:
+            return {}
+        params = [("user_login", s.lower()) for s in streamers]
+        url = f"{self.STREAMS_URL}?{urllib.parse.urlencode(params)}"
+
+        payload = None
+        for attempt in range(2):
+            token = self._get_token(force_refresh=(attempt == 1))
+            headers = {
+                "Client-ID": self.client_id,
+                "Authorization": f"Bearer {token}",
+            }
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    continue
+                raise
+
+        if not isinstance(payload, dict) or "data" not in payload:
+            raise ValueError(f"Reponse Helix inattendue : {str(payload)[:200]}")
+
+        live_by_login = {}
+        for item in payload.get("data") or []:
+            login = (item.get("user_login") or "").lower()
+            if login:
+                live_by_login[login] = item
+
+        now = time.time()
+        result = {}
+        for streamer in streamers:
+            item = live_by_login.get(streamer.lower())
+            if item and item.get("id"):
+                result[streamer] = {
+                    "is_live": True,
+                    "title": item.get("title") or "Live",
+                    "game_name": item.get("game_name") or "",
+                    "stream_id": item.get("id"),
+                    "updated_at": now,
+                }
+            else:
+                result[streamer] = {
+                    "is_live": False,
+                    "title": None,
+                    "game_name": "",
+                    "stream_id": None,
+                    "updated_at": now,
+                }
+        return result
+
+
 def fetch_batch_live_status(streamers):
-    """Fetch live status and title for all streamers in a single batched Twitch GraphQL request."""
+    """Fetch live status, title, and game for all streamers in a single batched Twitch GraphQL request."""
     aliases = {}
     fields = []
     for idx, streamer in enumerate(streamers):
         alias = f"u{idx}"
         safe_login = re.sub(r"[^a-z0-9_]", "", streamer.lower())
         aliases[alias] = streamer
-        fields.append(f'{alias}: user(login: "{safe_login}") {{ stream {{ id title type }} }}')
+        fields.append(f'{alias}: user(login: "{safe_login}") {{ stream {{ id title type game {{ name }} }} }}')
 
     query_str = "query { " + " ".join(fields) + " }"
     data = json.dumps({"query": query_str}).encode("utf-8")
@@ -416,9 +623,11 @@ def fetch_batch_live_status(streamers):
         user_obj = payload["data"].get(alias) or {}
         stream_obj = user_obj.get("stream")
         if stream_obj and stream_obj.get("id"):
+            game_obj = stream_obj.get("game") or {}
             result[streamer] = {
                 "is_live": True,
                 "title": stream_obj.get("title") or "Live",
+                "game_name": game_obj.get("name") or "",
                 "stream_id": stream_obj.get("id"),
                 "updated_at": now,
             }
@@ -426,6 +635,7 @@ def fetch_batch_live_status(streamers):
             result[streamer] = {
                 "is_live": False,
                 "title": None,
+                "game_name": "",
                 "stream_id": None,
                 "updated_at": now,
             }
@@ -433,23 +643,27 @@ def fetch_batch_live_status(streamers):
 
 
 class LiveMonitor:
-    """Central polling thread querying Twitch GQL once per interval for all configured streamers."""
+    """Central polling thread querying Twitch Helix (if configured) or batched GQL for all streamers."""
 
-    def __init__(self, streamers, streamlink_path, poll_interval, shutdown_event, notifier):
+    def __init__(self, streamers, streamlink_path, poll_interval, shutdown_event, notifier,
+                 helix_client=None, cfg=None):
         self.streamers = list(streamers)
         self.streamlink_path = streamlink_path
         self.poll_interval = max(10, int(poll_interval))
         self.shutdown_event = shutdown_event
         self.notifier = notifier
+        self.helix_client = helix_client
+        self.cfg = cfg
 
         self._lock = threading.Lock()
         self._status = {
-            s: {"is_live": False, "title": None, "stream_id": None, "updated_at": 0.0}
+            s: {"is_live": False, "title": None, "game_name": "", "stream_id": None, "updated_at": 0.0}
             for s in self.streamers
         }
         self._events = {s: threading.Event() for s in self.streamers}
         self._consecutive_failures = 0
         self._outage_start = None
+        self._poll_count = 0
         self._thread = None
 
     def start(self):
@@ -462,7 +676,7 @@ class LiveMonitor:
 
     def get_status(self, streamer):
         with self._lock:
-            return dict(self._status.get(streamer, {"is_live": False, "title": None, "stream_id": None}))
+            return dict(self._status.get(streamer, {"is_live": False, "title": None, "game_name": "", "stream_id": None}))
 
     def wait_until_live(self, streamer, timeout=None):
         ev = self._events[streamer]
@@ -471,7 +685,7 @@ class LiveMonitor:
         return ev.wait(timeout=timeout)
 
     def mark_offline(self, streamer):
-        """Force local state offline right after streamlink stops so we wait for a fresh GQL poll."""
+        """Force local state offline right after streamlink stops so we wait for a fresh poll."""
         with self._lock:
             if streamer in self._status:
                 self._status[streamer]["is_live"] = False
@@ -504,6 +718,7 @@ class LiveMonitor:
             updates[streamer] = {
                 "is_live": is_live,
                 "title": title,
+                "game_name": prev.get("game_name", "") if is_live else "",
                 "stream_id": prev.get("stream_id") if is_live else None,
                 "updated_at": now,
             }
@@ -511,8 +726,20 @@ class LiveMonitor:
 
     def _run(self):
         while not self.shutdown_event.is_set():
+            self._poll_count += 1
+            if self.cfg and (self._poll_count == 1 or self._poll_count % 10 == 0):
+                check_disk_space(self.cfg["root_dir"], self.cfg, self.notifier)
+
             try:
-                updates = fetch_batch_live_status(self.streamers)
+                if self.helix_client is not None:
+                    try:
+                        updates = self.helix_client.fetch_streams(self.streamers)
+                    except Exception as helix_err:
+                        logging.warning(f"[LiveMonitor] Echec Helix ({helix_err}), fallback GQL...")
+                        updates = fetch_batch_live_status(self.streamers)
+                else:
+                    updates = fetch_batch_live_status(self.streamers)
+
                 self._update_statuses(updates)
                 self._consecutive_failures = 0
                 self._outage_start = None
@@ -522,7 +749,7 @@ class LiveMonitor:
                     self._outage_start = time.monotonic()
                 outage_duration = time.monotonic() - self._outage_start
                 logging.warning(
-                    f"[LiveMonitor] Echec GQL Twitch ({self._consecutive_failures}) : {e}"
+                    f"[LiveMonitor] Echec detection Twitch ({self._consecutive_failures}) : {e}"
                 )
                 if self._consecutive_failures >= 3:
                     self._poll_fallback_streamlink()
@@ -530,7 +757,7 @@ class LiveMonitor:
                     self.notifier.notify_error(
                         "gql_outage",
                         "LiveMonitor",
-                        "La détection des lives via l'API GraphQL de Twitch ne répond plus depuis plus de 5 minutes. "
+                        "La détection des lives via l'API Twitch ne répond plus depuis plus de 5 minutes. "
                         "J'ai basculé temporairement sur streamlink pour ne rien rater, le temps que ça revienne.",
                         error_detail=str(e),
                         cooldown_seconds=3600,
@@ -619,9 +846,135 @@ def _find_font(candidates, size):
     return ImageFont.load_default()
 
 
+def load_chat_timestamps(chat_gz_path):
+    """Load sorted content_offset_seconds values from a .json.gz chat archive."""
+    if not chat_gz_path or not os.path.exists(chat_gz_path):
+        return []
+    try:
+        with gzip.open(chat_gz_path, "rt", encoding="utf-8") as f:
+            data = json.load(f)
+        comments = data.get("comments") if isinstance(data, dict) else None
+        if not isinstance(comments, list):
+            return []
+        timestamps = []
+        for c in comments:
+            if isinstance(c, dict):
+                try:
+                    timestamps.append(float(c.get("content_offset_seconds", 0.0)))
+                except (TypeError, ValueError):
+                    continue
+        timestamps.sort()
+        return timestamps
+    except Exception as e:
+        logging.warning(f"Impossible de lire les timestamps du chat ({chat_gz_path}) : {e}")
+        return []
+
+
+def find_peak_chat_timestamp(timestamps, zone_start, zone_end, fallback_ts, window_sec=15.0, lead_sec=4.0):
+    """Find the busiest chat window inside [zone_start, zone_end] and return timestamp slightly before its center."""
+    in_zone = [ts for ts in timestamps if zone_start <= ts <= zone_end]
+    if len(in_zone) < 2:
+        return fallback_ts
+
+    best_count = 0
+    best_center = fallback_ts
+    left = 0
+    for right in range(len(in_zone)):
+        while in_zone[right] - in_zone[left] > window_sec:
+            left += 1
+        count = right - left + 1
+        if count > best_count:
+            best_count = count
+            best_center = 0.5 * (in_zone[left] + in_zone[right])
+
+    if best_count < 2:
+        return fallback_ts
+    return max(zone_start, min(zone_end, best_center - lead_sec))
+
+
+def pick_thumbnail_timestamps(duration, chat_gz_path=None):
+    """Return [(target_ts, zone_start, zone_end), ...] around 20%, 50%, 75% guided by chat activity."""
+    if duration is None or duration <= 0:
+        return [(10.0, 0.0, 30.0)]
+
+    anchors = [
+        (duration * 0.20, duration * 0.10, duration * 0.30),
+        (duration * 0.50, duration * 0.40, duration * 0.60),
+        (duration * 0.75, duration * 0.65, duration * 0.85),
+    ]
+
+    if duration < 30.0:
+        return [
+            (max(0.0, min(duration - 0.5, a)), max(0.0, s), max(0.0, min(duration - 0.2, e)))
+            for a, s, e in anchors
+        ]
+
+    min_ts = 5.0
+    max_ts = max(min_ts, duration - 5.0)
+    chat_ts = load_chat_timestamps(chat_gz_path) if chat_gz_path else []
+
+    results = []
+    for anchor, z_start, z_end in anchors:
+        z_s = max(min_ts, min(max_ts, z_start))
+        z_e = max(z_s, min(max_ts, z_end))
+        fallback = max(z_s, min(z_e, anchor))
+        if chat_ts:
+            picked = find_peak_chat_timestamp(chat_ts, z_s, z_e, fallback)
+        else:
+            picked = fallback
+        results.append((picked, z_s, z_e))
+    return results
+
+
+def _score_frame_quality(img_path):
+    """Score frame usability: (is_good, stddev, mean). Rejects nearly black or flat frames."""
+    try:
+        with Image.open(img_path) as im:
+            gray = im.convert("L")
+            stat = ImageStat.Stat(gray)
+            mean_val = float(stat.mean[0])
+            std_val = float(stat.stddev[0])
+        is_good = mean_val >= 18.0 and std_val >= 10.0
+        return is_good, std_val, mean_val
+    except Exception:
+        return False, -1.0, 0.0
+
+
+def extract_best_frame(video_path, target_ts, zone_start, zone_end, output_img, ffmpeg_path):
+    """Extract frame at target_ts; if dark/flat, try nearby offsets inside [zone_start, zone_end]."""
+    if not extract_frame(video_path, target_ts, output_img, ffmpeg_path):
+        return False
+
+    is_good, best_std, _ = _score_frame_quality(output_img)
+    if is_good:
+        return True
+
+    candidate_path = f"{output_img}.cand.jpg"
+    best_candidate_found = False
+    offsets = (-5.0, 5.0, -15.0, 15.0)
+    try:
+        for off in offsets:
+            cand_ts = max(zone_start, min(zone_end, target_ts + off))
+            if abs(cand_ts - target_ts) < 0.5:
+                continue
+            if not extract_frame(video_path, cand_ts, candidate_path, ffmpeg_path):
+                continue
+            cand_good, cand_std, _ = _score_frame_quality(candidate_path)
+            if cand_good or cand_std > best_std:
+                os.replace(candidate_path, output_img)
+                best_std = cand_std
+                best_candidate_found = True
+                if cand_good:
+                    return True
+    finally:
+        _safe_remove(candidate_path)
+
+    return os.path.exists(output_img) and os.path.getsize(output_img) > 0 or best_candidate_found
+
+
 def generate_pro_thumbnail(title, streamer, date_str, base_bg, video_path, output_path, text_color,
                            ffmpeg_path="/usr/bin/ffmpeg", ffprobe_path="/usr/bin/ffprobe",
-                           bg_darken=0.5):
+                           bg_darken=0.5, chat_gz_path=None):
     """Generate a 1280x720 JPEG thumbnail strictly under 2 MB with safe cleanup and emoji handling."""
     if not base_bg or not os.path.exists(base_bg):
         logging.warning(f"[{streamer}] Image de fond introuvable : {base_bg}")
@@ -645,14 +998,10 @@ def generate_pro_thumbnail(title, streamer, date_str, base_bg, video_path, outpu
             bg = Image.blend(bg, bg_dark, min(1.0, darken))
 
         dur = get_video_duration(video_path, ffprobe_path)
-        if dur is not None and dur > 0:
-            timestamps = [min(1200.0, dur * 0.2), dur * 0.5, dur * 0.75]
-        else:
-            # Unknown duration: extract a single safe frame near the start
-            timestamps = [10.0]
+        ts_specs = pick_thumbnail_timestamps(dur, chat_gz_path=chat_gz_path)
 
-        for ts, tmp_path in zip(timestamps, tmp_files):
-            extract_frame(video_path, ts, tmp_path, ffmpeg_path)
+        for (ts, z_s, z_e), tmp_path in zip(ts_specs, tmp_files):
+            extract_best_frame(video_path, ts, z_s, z_e, tmp_path, ffmpeg_path)
 
         layer_cards = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
         card_specs = [
@@ -753,30 +1102,53 @@ def generate_pro_thumbnail(title, streamer, date_str, base_bg, video_path, outpu
 # Chapters & IRC Chat Recording
 # ---------------------------------------------------------------------------
 
-def track_chapters(streamer, raw_file, first_title, chapters_list, stop_event, chapter_poll_seconds=120):
-    while not os.path.exists(raw_file) and not stop_event.is_set():
+def track_chapters(streamer, raw_file, first_title, chapters_list, stop_event,
+                   chapter_poll_seconds=120, media_clock=None, live_monitor=None, first_game=""):
+    while not (os.path.exists(raw_file) and os.path.getsize(raw_file) > 0) and not stop_event.is_set():
         time.sleep(0.5)
     if stop_event.is_set():
         return
 
-    start_time = time.time()
+    if media_clock is not None:
+        media_clock.start()
+    fallback_start = time.monotonic()
+
+    def _elapsed():
+        if media_clock is not None:
+            return media_clock.elapsed()
+        return time.monotonic() - fallback_start
+
     clean_first = sanitize_youtube_text(first_title, single_line=True) or "Live"
-    chapters_list.append(f"00:00 {clean_first}")
+    last_game = sanitize_youtube_text(first_game, single_line=True)
+    first_label = f"[{last_game}] {clean_first}" if last_game else clean_first
+    chapters_list.append(f"00:00 {first_label}")
     last_title = clean_first
 
     while not stop_event.is_set():
         if stop_event.wait(chapter_poll_seconds):
             break
 
-        current_title = get_stream_title(streamer, shutdown_event=stop_event)
+        current_title = None
+        current_game = ""
+        if live_monitor is not None:
+            st = live_monitor.get_status(streamer)
+            if st.get("is_live"):
+                current_title = st.get("title")
+                current_game = sanitize_youtube_text(st.get("game_name", ""), single_line=True)
+        if not current_title:
+            current_title = get_stream_title(streamer, shutdown_event=stop_event)
+
         if not current_title or current_title == "Live":
             continue
         clean_current = sanitize_youtube_text(current_title, single_line=True)
-        if clean_current and clean_current != last_title:
-            elapsed = time.time() - start_time
+        if clean_current and (clean_current != last_title or (current_game and current_game != last_game)):
+            elapsed = _elapsed()
             if elapsed >= 10:
-                chapters_list.append(f"{format_chapter_time(elapsed)} {clean_current}")
+                label = f"[{current_game}] {clean_current}" if current_game else clean_current
+                chapters_list.append(f"{format_chapter_time(elapsed)} {label}")
                 last_title = clean_current
+                if current_game:
+                    last_game = current_game
 
 
 def parse_twitch_irc_line(line, elapsed):
@@ -901,13 +1273,24 @@ def compress_jsonl_to_gz(streamer, jsonl_file, json_gz_file):
     return count > 0
 
 
-def record_chat(streamer, chat_file, json_gz_file, raw_file, stop_event, enable_vtt=True):
-    while not os.path.exists(raw_file) and not stop_event.is_set():
+def record_chat(streamer, chat_file, json_gz_file, raw_file, stop_event, enable_vtt=True, media_clock=None):
+    while not (os.path.exists(raw_file) and os.path.getsize(raw_file) > 0) and not stop_event.is_set():
         time.sleep(0.5)
     if stop_event.is_set():
         return
 
-    start_time = time.time()
+    if media_clock is not None:
+        media_clock.start()
+    fallback_start = time.monotonic()
+
+    def _elapsed():
+        if media_clock is not None:
+            return media_clock.elapsed()
+        return time.monotonic() - fallback_start
+
+    def _is_paused():
+        return media_clock is not None and media_clock.is_paused()
+
     jsonl_file = json_gz_file + ".tmp.jsonl"
     messages = []
     last_state_text = ""
@@ -948,7 +1331,7 @@ def record_chat(streamer, chat_file, json_gz_file, raw_file, stop_event, enable_
                                     sock.sendall(pong.encode("utf-8"))
                                     continue
 
-                                elapsed = time.time() - start_time
+                                elapsed = _elapsed()
                                 parsed = parse_twitch_irc_line(line, elapsed)
                                 if parsed:
                                     user, msg, comment_obj = parsed
@@ -963,8 +1346,8 @@ def record_chat(streamer, chat_file, json_gz_file, raw_file, stop_event, enable_
                         except socket.timeout:
                             pass
 
-                        if vtt_handle:
-                            current_time = time.time() - start_time
+                        if vtt_handle and not _is_paused():
+                            current_time = _elapsed()
                             active_msgs = [m[1] for m in messages if current_time - m[0] <= 10.0][-4:]
                             current_state_text = "\n".join(active_msgs)
 
@@ -991,7 +1374,7 @@ def record_chat(streamer, chat_file, json_gz_file, raw_file, stop_event, enable_
                             pass
 
         if vtt_handle and last_state_text != "":
-            end_time = time.time() - start_time
+            end_time = _elapsed()
             if end_time > last_state_start:
                 t_start = format_vtt_time(last_state_start)
                 t_end = format_vtt_time(end_time)
@@ -1747,6 +2130,7 @@ def _handle_upload(job, cfg, queue, notifier):
                 ffmpeg_path=cfg["ffmpeg_path"],
                 ffprobe_path=cfg["ffprobe_path"],
                 bg_darken=scfg.get("bg_darken", 0.5),
+                chat_gz_path=chat_gz_file,
             )
             job["has_thumbnail"] = has_thumbnail
             queue.save(job)
@@ -1993,7 +2377,7 @@ def upload_worker_loop(cfg, queue, shutdown_event, notifier):
 # Stream Capture Loop
 # ---------------------------------------------------------------------------
 
-def _pump_streamlink_output(pipe, streamer, tail_buffer):
+def _pump_streamlink_output(pipe, streamer, tail_buffer, media_clock=None):
     try:
         for raw_line in iter(pipe.readline, ""):
             line = raw_line.strip()
@@ -2001,6 +2385,15 @@ def _pump_streamlink_output(pipe, streamer, tail_buffer):
                 continue
             tail_buffer.append(line)
             low = line.lower()
+            if media_clock is not None:
+                if "filtering out segments and pausing stream output" in low:
+                    media_clock.pause()
+                    logging.info(f"[{streamer}][streamlink] Pub detectee : horloge chat mise en pause.")
+                    continue
+                if "resuming stream output" in low:
+                    media_clock.resume()
+                    logging.info(f"[{streamer}][streamlink] Fin de pub : reprise horloge chat.")
+                    continue
             if any(k in low for k in ("error", "warning", "ad ", "ads", "ended", "closing")):
                 logging.info(f"[{streamer}][streamlink] {line}")
     except Exception:
@@ -2031,6 +2424,10 @@ def record_streamer_loop(streamer, cfg, live_monitor, queue, shutdown_event, not
 
             status = live_monitor.get_status(streamer)
             if not status.get("is_live"):
+                continue
+
+            if check_disk_space(root_dir, cfg, notifier) == "critical":
+                shutdown_event.wait(60)
                 continue
 
             session_title = status.get("title") or get_stream_title(streamer, shutdown_event) or "Live"
@@ -2076,15 +2473,18 @@ def record_streamer_loop(streamer, cfg, live_monitor, queue, shutdown_event, not
 
                 stop_aux_event = threading.Event()
                 chapters_list = []
+                media_clock = StreamMediaClock()
+                seg_game = cur_status.get("game_name", "")
 
                 chat_thread = threading.Thread(
                     target=record_chat,
-                    args=(streamer, seg_chat_file, seg_chat_gz_file, seg_raw_file, stop_aux_event, enable_vtt),
+                    args=(streamer, seg_chat_file, seg_chat_gz_file, seg_raw_file, stop_aux_event, enable_vtt, media_clock),
                     daemon=True,
                 )
                 chapters_thread = threading.Thread(
                     target=track_chapters,
-                    args=(streamer, seg_raw_file, seg_title, chapters_list, stop_aux_event, chapter_poll),
+                    args=(streamer, seg_raw_file, seg_title, chapters_list, stop_aux_event, chapter_poll,
+                          media_clock, live_monitor, seg_game),
                     daemon=True,
                 )
                 chat_thread.start()
@@ -2092,6 +2492,7 @@ def record_streamer_loop(streamer, cfg, live_monitor, queue, shutdown_event, not
 
                 cmd_record = [
                     cfg["streamlink_path"],
+                    "--loglevel", "info",
                     f"twitch.tv/{streamer}",
                     "1080p60,1080p,best",
                     "--twitch-disable-ads",
@@ -2108,7 +2509,7 @@ def record_streamer_loop(streamer, cfg, live_monitor, queue, shutdown_event, not
                 )
                 pump_thread = threading.Thread(
                     target=_pump_streamlink_output,
-                    args=(proc.stdout, streamer, tail_buffer),
+                    args=(proc.stdout, streamer, tail_buffer, media_clock),
                     daemon=True,
                 )
                 pump_thread.start()
@@ -2131,6 +2532,12 @@ def record_streamer_loop(streamer, cfg, live_monitor, queue, shutdown_event, not
                 stop_aux_event.set()
                 chat_thread.join(timeout=15)
                 chapters_thread.join(timeout=10)
+
+                if media_clock.ad_breaks > 0:
+                    logging.info(
+                        f"[{streamer}] Synchronisation chat : {media_clock.ad_breaks} coupure(s) pub "
+                        f"({media_clock.total_paused:.1f}s compensees)."
+                    )
 
                 # Clear cached live flag so grace-period wait requires a fresh GQL confirmation
                 live_monitor.mark_offline(streamer)
@@ -2248,12 +2655,23 @@ def main():
         user_id=os.environ.get("DISCORD_USER_ID", ""),
     )
     queue = JobQueue(cfg["root_dir"])
+    twitch_client_id = os.environ.get("TWITCH_CLIENT_ID", "").strip()
+    twitch_client_secret = os.environ.get("TWITCH_CLIENT_SECRET", "").strip()
+    helix_client = None
+    if twitch_client_id and twitch_client_secret:
+        helix_client = TwitchHelixClient(twitch_client_id, twitch_client_secret)
+        logging.info("Mode detection live : Twitch Helix API (avec fallback GQL)")
+    else:
+        logging.info("Mode detection live : Twitch GQL")
+
     live_monitor = LiveMonitor(
         streamers=list(cfg["streamers"].keys()),
         streamlink_path=cfg["streamlink_path"],
         poll_interval=cfg.get("poll_interval_seconds", 25),
         shutdown_event=shutdown_event,
         notifier=notifier,
+        helix_client=helix_client,
+        cfg=cfg,
     )
 
     logging.info(f"Demarrage du DVR Twitch ({len(cfg['streamers'])} streamers surveilles)")
