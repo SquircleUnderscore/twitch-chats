@@ -22,14 +22,32 @@ from twitch_dvr.config import (
     load_dotenv,
 )
 from twitch_dvr.db import ACTIVE_STATES, DVRDatabase
+from twitch_dvr.mirrors import check_youtube_oauth_health
+from twitch_dvr.notify import DiscordNotifier
 from twitch_dvr.thumbnail import generate_preview_thumbnail
 from twitch_dvr.utils import _safe_remove, get_disk_stats, sanitize_filename
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
 COLOR_RE = re.compile(r"^(#[0-9A-Fa-f]{3,6}|[a-zA-Z]{3,20})$")
+DURATION_RE = re.compile(r"^\d+[hms]$")
 
 _security = HTTPBasic(auto_error=False)
+
+
+class SettingsUpdate(BaseModel):
+    concat_grace_seconds: Optional[int] = None
+    max_concat_total_seconds: Optional[int] = None
+    poll_interval_seconds: Optional[int] = None
+    chapter_poll_seconds: Optional[int] = None
+    max_hls_duration: Optional[str] = None
+    enable_vtt_captions: Optional[bool] = None
+    enable_copyright_mirror: Optional[bool] = None
+    copyright_check_delay_seconds: Optional[int] = None
+    copyright_check_max_attempts: Optional[int] = None
+    copyright_block_countries: Optional[list[str]] = None
+    min_free_disk_gb: Optional[float] = None
+    critical_free_disk_gb: Optional[float] = None
 
 
 class StreamerCreate(BaseModel):
@@ -108,6 +126,19 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         config_store.reload_if_changed()
         return config_store.get()
 
+    _oauth_cache = {"checked_at": 0.0, "result": None}
+
+    def _get_yt_oauth_status(force=False):
+        now_m = time.monotonic()
+        if not force and _oauth_cache["result"] is not None and (now_m - _oauth_cache["checked_at"]) < 300.0:
+            return _oauth_cache["result"]
+        c = _get_cfg()
+        res = check_youtube_oauth_health(c.get("yt_secrets_path", ""), c.get("yt_token_path", ""))
+        res["checked_at"] = time.time()
+        _oauth_cache["checked_at"] = now_m
+        _oauth_cache["result"] = res
+        return res
+
     @app.get("/", response_class=HTMLResponse)
     def index(_auth: bool = Depends(require_auth)):
         with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
@@ -161,6 +192,7 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 "critical_free_gb": c.get("critical_free_disk_gb", 5),
             },
             "quota": db.get_today_quota_summary(),
+            "youtube_oauth": _get_yt_oauth_status(force=False),
             "counts": db.get_job_counts(),
             "live_count": live_count,
             "recording_count": recording_count,
@@ -482,6 +514,98 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         }
         job_id = db.enqueue(job)
         return {"status": "enqueued", "job_id": job_id, "job": db.get_job(job_id)}
+
+    # --- Health, Settings & Discord Test ---
+
+    @app.post("/api/health/youtube")
+    def recheck_youtube_health(_auth: bool = Depends(require_auth)):
+        return _get_yt_oauth_status(force=True)
+
+    @app.get("/api/settings")
+    def get_settings(_auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        return {
+            "concat_grace_seconds": int(c.get("concat_grace_seconds", 600)),
+            "max_concat_total_seconds": int(c.get("max_concat_total_seconds", 37800)),
+            "poll_interval_seconds": int(c.get("poll_interval_seconds", 25)),
+            "chapter_poll_seconds": int(c.get("chapter_poll_seconds", 120)),
+            "max_hls_duration": str(c.get("max_hls_duration", "11h")),
+            "enable_vtt_captions": bool(c.get("enable_vtt_captions", True)),
+            "enable_copyright_mirror": bool(c.get("enable_copyright_mirror", True)),
+            "copyright_check_delay_seconds": int(c.get("copyright_check_delay_seconds", 900)),
+            "copyright_check_max_attempts": int(c.get("copyright_check_max_attempts", 4)),
+            "copyright_block_countries": list(c.get("copyright_block_countries", ["FR"])),
+            "min_free_disk_gb": float(c.get("min_free_disk_gb", 20)),
+            "critical_free_disk_gb": float(c.get("critical_free_disk_gb", 5)),
+        }
+
+    @app.put("/api/settings")
+    def update_settings(body: SettingsUpdate, _auth: bool = Depends(require_auth)):
+        if body.concat_grace_seconds is not None and not (0 <= body.concat_grace_seconds <= 3600):
+            raise HTTPException(status_code=400, detail="concat_grace_seconds doit être entre 0 et 3600")
+        if body.max_concat_total_seconds is not None and not (600 <= body.max_concat_total_seconds <= 43200):
+            raise HTTPException(status_code=400, detail="max_concat_total_seconds doit être entre 600 et 43200")
+        if body.poll_interval_seconds is not None and not (10 <= body.poll_interval_seconds <= 300):
+            raise HTTPException(status_code=400, detail="poll_interval_seconds doit être entre 10 et 300")
+        if body.chapter_poll_seconds is not None and not (30 <= body.chapter_poll_seconds <= 600):
+            raise HTTPException(status_code=400, detail="chapter_poll_seconds doit être entre 30 et 600")
+        if body.max_hls_duration is not None and not DURATION_RE.match(body.max_hls_duration.strip()):
+            raise HTTPException(status_code=400, detail="max_hls_duration invalide (ex. 11h)")
+        if body.copyright_check_delay_seconds is not None and not (60 <= body.copyright_check_delay_seconds <= 7200):
+            raise HTTPException(status_code=400, detail="copyright_check_delay_seconds doit être entre 60 et 7200")
+        if body.copyright_check_max_attempts is not None and not (1 <= body.copyright_check_max_attempts <= 12):
+            raise HTTPException(status_code=400, detail="copyright_check_max_attempts doit être entre 1 et 12")
+        if body.min_free_disk_gb is not None and body.min_free_disk_gb < 1:
+            raise HTTPException(status_code=400, detail="min_free_disk_gb doit être >= 1")
+        if body.critical_free_disk_gb is not None and body.critical_free_disk_gb < 0.5:
+            raise HTTPException(status_code=400, detail="critical_free_disk_gb doit être >= 0.5")
+
+        def _mutate(cfg_dict):
+            if body.concat_grace_seconds is not None:
+                cfg_dict["concat_grace_seconds"] = int(body.concat_grace_seconds)
+            if body.max_concat_total_seconds is not None:
+                cfg_dict["max_concat_total_seconds"] = int(body.max_concat_total_seconds)
+            if body.poll_interval_seconds is not None:
+                cfg_dict["poll_interval_seconds"] = int(body.poll_interval_seconds)
+            if body.chapter_poll_seconds is not None:
+                cfg_dict["chapter_poll_seconds"] = int(body.chapter_poll_seconds)
+            if body.max_hls_duration is not None:
+                cfg_dict["max_hls_duration"] = body.max_hls_duration.strip()
+            if body.enable_vtt_captions is not None:
+                cfg_dict["enable_vtt_captions"] = bool(body.enable_vtt_captions)
+            if body.enable_copyright_mirror is not None:
+                cfg_dict["enable_copyright_mirror"] = bool(body.enable_copyright_mirror)
+            if body.copyright_check_delay_seconds is not None:
+                cfg_dict["copyright_check_delay_seconds"] = int(body.copyright_check_delay_seconds)
+            if body.copyright_check_max_attempts is not None:
+                cfg_dict["copyright_check_max_attempts"] = int(body.copyright_check_max_attempts)
+            if body.copyright_block_countries is not None:
+                cleaned = [c.strip().upper() for c in body.copyright_block_countries if c and len(c.strip()) == 2]
+                cfg_dict["copyright_block_countries"] = cleaned
+            if body.min_free_disk_gb is not None:
+                cfg_dict["min_free_disk_gb"] = float(body.min_free_disk_gb)
+            if body.critical_free_disk_gb is not None:
+                cfg_dict["critical_free_disk_gb"] = float(body.critical_free_disk_gb)
+
+        config_store.update(_mutate)
+        return {"status": "saved", "settings": get_settings(_auth=True)}
+
+    @app.post("/api/test-discord")
+    def test_discord_webhook(_auth: bool = Depends(require_auth)):
+        webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+        user_id = os.environ.get("DISCORD_USER_ID", "").strip()
+        if not webhook_url:
+            raise HTTPException(status_code=400, detail="DISCORD_WEBHOOK_URL non configuré dans .env")
+        notifier = DiscordNotifier(webhook_url=webhook_url, user_id=user_id)
+        ok = notifier.notify_error(
+            "manual_test",
+            "Admin Web",
+            "Test manuel du webhook Discord depuis le panel admin : tout fonctionne correctement !",
+            cooldown_seconds=0,
+        )
+        if not ok:
+            raise HTTPException(status_code=502, detail="Échec de l'envoi vers le webhook Discord")
+        return {"ok": True}
 
     # --- Logs ---
 

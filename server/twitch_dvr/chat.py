@@ -4,12 +4,16 @@ import gzip
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import time
+import urllib.request
 
 from twitch_dvr.twitch_api import get_stream_title
 from twitch_dvr.utils import (
+    TWITCH_GQL_CLIENT_ID,
+    TWITCH_GQL_URL,
     TWITCH_IRC_HOST,
     TWITCH_IRC_TLS_PORT,
     escape_vtt_text,
@@ -18,6 +22,208 @@ from twitch_dvr.utils import (
     sanitize_youtube_text,
     unescape_irc_tag,
 )
+
+_VOD_COMMENTS_SHA256 = "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a"
+
+
+def extract_twitch_vod_id(vod_url):
+    """Extract numeric Twitch VOD ID from URLs like https://www.twitch.tv/videos/123456789."""
+    if not vod_url:
+        return None
+    m = re.search(r"twitch\.tv/videos/(\d+)", str(vod_url))
+    return m.group(1) if m else None
+
+
+def download_twitch_vod_chat(vod_url, streamer, out_gz_path, out_vtt_path=None,
+                             progress_cb=None, max_pages=4000):
+    """Download Twitch VOD chat via GQL VideoCommentsByOffsetOrCursor into .json.gz (and optional .vtt).
+
+    Returns (comment_count, has_vtt).
+    """
+    vod_id = extract_twitch_vod_id(vod_url)
+    if not vod_id:
+        return 0, False
+
+    headers = {
+        "Client-ID": TWITCH_GQL_CLIENT_ID,
+        "Content-Type": "application/json",
+    }
+    tmp_gz = out_gz_path + ".tmp"
+    tmp_vtt = (out_vtt_path + ".tmp") if out_vtt_path else None
+    prefix = json.dumps({"channel": streamer}, ensure_ascii=False, separators=(",", ":"))[:-1] + ',"comments":['
+
+    count = 0
+    cursor = None
+    vtt_messages = []
+    last_state_text = ""
+    last_state_start = 0.0
+    vtt_cues = 0
+    vtt_handle = None
+
+    try:
+        if tmp_vtt:
+            vtt_handle = open(tmp_vtt, "w", encoding="utf-8")
+            vtt_handle.write("WEBVTT\n\n")
+
+        with gzip.open(tmp_gz, "wt", encoding="utf-8") as gz:
+            gz.write(prefix)
+            first = True
+
+            for _page in range(max_pages):
+                variables = {"videoID": str(vod_id)}
+                if cursor is None:
+                    variables["contentOffsetSeconds"] = 0
+                else:
+                    variables["cursor"] = cursor
+
+                body_payload = [{
+                    "operationName": "VideoCommentsByOffsetOrCursor",
+                    "variables": variables,
+                    "extensions": {
+                        "persistedQuery": {
+                            "version": 1,
+                            "sha256Hash": _VOD_COMMENTS_SHA256,
+                        }
+                    },
+                }]
+                req = urllib.request.Request(
+                    TWITCH_GQL_URL,
+                    data=json.dumps(body_payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+
+                root = parsed[0] if isinstance(parsed, list) and parsed else parsed
+                comments_obj = ((root.get("data") or {}).get("video") or {}).get("comments") or {}
+                edges = comments_obj.get("edges") or []
+                if not edges:
+                    break
+
+                for edge in edges:
+                    node = (edge or {}).get("node") or {}
+                    msg_obj = node.get("message") or {}
+                    commenter = node.get("commenter") or {}
+                    fragments = msg_obj.get("fragments") or []
+
+                    body_parts = []
+                    emotes = []
+                    js_pos = 0
+                    for frag in fragments:
+                        text = frag.get("text") or ""
+                        frag_len_utf16 = len(text.encode("utf-16-le")) // 2
+                        emote_info = frag.get("emote")
+                        if emote_info and emote_info.get("emoteID"):
+                            emotes.append({
+                                "emoticon_id": str(emote_info["emoteID"]),
+                                "start": js_pos,
+                                "end": js_pos + frag_len_utf16,
+                            })
+                        body_parts.append(text)
+                        js_pos += frag_len_utf16
+
+                    msg_body = "".join(body_parts) if fragments else (msg_obj.get("body") or "")
+                    display_name = commenter.get("displayName") or commenter.get("login") or "Anonymous"
+                    color = msg_obj.get("userColor") or ""
+                    offset_sec = float(node.get("contentOffsetSeconds") or 0.0)
+
+                    badges = []
+                    for b in (msg_obj.get("userBadges") or []):
+                        set_id = b.get("setID") or b.get("_id")
+                        version = b.get("version") or "1"
+                        if set_id:
+                            badges.append({"_id": str(set_id), "version": str(version)})
+
+                    comment_json = {
+                        "_id": str(node.get("id") or ""),
+                        "content_offset_seconds": round(offset_sec, 2),
+                        "commenter": {
+                            "display_name": display_name,
+                            "color": color,
+                        },
+                        "badges": badges,
+                        "message": {
+                            "body": msg_body,
+                            "emotes": emotes,
+                        },
+                    }
+                    if not first:
+                        gz.write(",")
+                    else:
+                        first = False
+                    gz.write(json.dumps(comment_json, ensure_ascii=False, separators=(",", ":")))
+                    count += 1
+
+                    if vtt_handle is not None:
+                        safe_user = escape_vtt_text(display_name)
+                        safe_msg = escape_vtt_text(msg_body)
+                        vtt_messages.append((offset_sec, f"<b>{safe_user}</b>: {safe_msg}"))
+                        active_msgs = [m[1] for m in vtt_messages if offset_sec - m[0] <= 10.0][-4:]
+                        cur_state = "\n".join(active_msgs)
+                        if cur_state != last_state_text:
+                            if last_state_text and offset_sec > last_state_start:
+                                vtt_handle.write(
+                                    f"{format_vtt_time(last_state_start)} --> {format_vtt_time(offset_sec)}\n"
+                                    f"{last_state_text}\n\n"
+                                )
+                                vtt_cues += 1
+                            last_state_text = cur_state
+                            last_state_start = offset_sec
+                        vtt_messages = [m for m in vtt_messages if offset_sec - m[0] <= 15.0]
+
+                    if progress_cb and count % 500 == 0:
+                        progress_cb(count)
+
+                page_info = comments_obj.get("pageInfo") or {}
+                next_cursor = edges[-1].get("cursor")
+                if not page_info.get("hasNextPage") or not next_cursor or next_cursor == cursor:
+                    break
+                cursor = next_cursor
+
+            gz.write("]}")
+
+        if vtt_handle is not None:
+            if last_state_text:
+                end_ts = last_state_start + 8.0
+                vtt_handle.write(
+                    f"{format_vtt_time(last_state_start)} --> {format_vtt_time(end_ts)}\n"
+                    f"{last_state_text}\n\n"
+                )
+                vtt_cues += 1
+            vtt_handle.close()
+            vtt_handle = None
+
+        has_vtt = False
+        if count > 0:
+            os.replace(tmp_gz, out_gz_path)
+            if tmp_vtt and vtt_cues > 0:
+                os.replace(tmp_vtt, out_vtt_path)
+                has_vtt = True
+            elif tmp_vtt and os.path.exists(tmp_vtt):
+                os.remove(tmp_vtt)
+        else:
+            if os.path.exists(tmp_gz):
+                os.remove(tmp_gz)
+            if tmp_vtt and os.path.exists(tmp_vtt):
+                os.remove(tmp_vtt)
+
+        if progress_cb and count > 0:
+            progress_cb(count)
+        return count, has_vtt
+    except Exception:
+        if vtt_handle is not None:
+            try:
+                vtt_handle.close()
+            except Exception:
+                pass
+        for p in (tmp_gz, tmp_vtt):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        raise
 
 
 def track_chapters(streamer, raw_file, first_title, chapters_list, stop_event,

@@ -4,28 +4,48 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Twitch DVR — Admin</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/core@1.0.0-beta20/dist/css/tabler.min.css" />
+  <link rel="stylesheet" href="/static/vendor/tabler.min.css" />
   <style>
     :root {
       --tblr-body-bg: #f5f7fb;
       --tblr-bg-surface: #ffffff;
+      --tblr-bg-surface-secondary: #f1f3f5;
       --tblr-border-color: #e4e7ec;
       --tblr-primary: #467fcf;
+      --tblr-primary-rgb: 70, 127, 207;
     }
     [data-bs-theme="dark"] {
       --tblr-body-bg: #181a1d;
-      --tblr-bg-surface: #212428;
-      --tblr-bg-surface-secondary: #282c31;
-      --tblr-border-color: #32373d;
+      --tblr-bg-surface: #202225;
+      --tblr-bg-surface-secondary: #272a2e;
+      --tblr-bg-surface-tertiary: #2e3237;
+      --tblr-bg-forms: #272a2e;
+      --tblr-border-color: #3a3f45;
+      --tblr-border-color-translucent: rgba(255, 255, 255, 0.1);
       --tblr-body-color: #e4e7eb;
       --tblr-secondary: #9aa1a9;
+      --tblr-muted: #8b929a;
       --tblr-primary: #5c91db;
+      --tblr-primary-rgb: 92, 145, 219;
+      --tblr-table-bg: #202225;
+      --tblr-table-striped-bg: #24272b;
+      --tblr-table-hover-bg: #2a2e33;
+      --tblr-table-border-color: #34383e;
+      --tblr-modal-bg: #202225;
+      --tblr-modal-border-color: #3a3f45;
+      --tblr-modal-header-border-color: #34383e;
+      --tblr-modal-footer-border-color: #34383e;
+      --tblr-modal-footer-bg: #1b1d20;
     }
-    body { background-color: var(--tblr-body-bg); }
+    body { background-color: var(--tblr-body-bg); color: var(--tblr-body-color); }
     .card {
       background-color: var(--tblr-bg-surface);
       border: 1px solid var(--tblr-border-color);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+    }
+    .card-header {
+      background-color: transparent;
+      border-bottom: 1px solid var(--tblr-border-color);
     }
     .navbar {
       background-color: var(--tblr-bg-surface);
@@ -33,11 +53,87 @@
     }
     .nav-pills .nav-link { color: var(--tblr-secondary); font-weight: 500; }
     .nav-pills .nav-link.active {
-      background-color: rgba(70, 127, 207, 0.12);
+      background-color: rgba(70, 127, 207, 0.14);
       color: var(--tblr-primary);
     }
+
+    /* Force pure neutral charcoal grays in dark mode (override Tabler's blue-slate defaults) */
+    [data-bs-theme="dark"] .modal-content,
+    [data-bs-theme="dark"] .modal-header {
+      background-color: #202225 !important;
+      border-color: #34383e !important;
+      color: #e4e7eb !important;
+    }
+    [data-bs-theme="dark"] .modal-footer {
+      background-color: #1b1d20 !important;
+      border-top-color: #34383e !important;
+    }
+    [data-bs-theme="dark"] .form-control,
+    [data-bs-theme="dark"] .form-select,
+    [data-bs-theme="dark"] .input-group-text {
+      background-color: #272a2e !important;
+      border-color: #3a3f45 !important;
+      color: #e4e7eb !important;
+    }
+    [data-bs-theme="dark"] .form-control:focus,
+    [data-bs-theme="dark"] .form-select:focus {
+      background-color: #2c3035 !important;
+      border-color: #5c91db !important;
+      box-shadow: 0 0 0 2px rgba(92, 145, 219, 0.2) !important;
+      color: #f3f4f6 !important;
+    }
+    [data-bs-theme="dark"] .form-control:disabled,
+    [data-bs-theme="dark"] .form-control[readonly],
+    [data-bs-theme="dark"] .form-select:disabled {
+      background-color: #2b2e33 !important;
+      color: #8b929a !important;
+      border-color: #3a3f45 !important;
+    }
+    [data-bs-theme="dark"] .form-control::file-selector-button {
+      background-color: #2e3237 !important;
+      color: #e4e7eb !important;
+      border-color: #3a3f45 !important;
+    }
+    [data-bs-theme="dark"] .form-check-input:not(:checked) {
+      background-color: #272a2e !important;
+      border-color: #4b5158 !important;
+    }
+    [data-bs-theme="dark"] .table,
+    [data-bs-theme="dark"] .table > :not(caption) > * > * {
+      background-color: transparent !important;
+      border-color: #34383e !important;
+      color: #e4e7eb !important;
+    }
+    [data-bs-theme="dark"] .table thead th {
+      background-color: #1b1d20 !important;
+      color: #9aa1a9 !important;
+    }
+    [data-bs-theme="dark"] .form-control::placeholder {
+      color: #6f767f !important;
+    }
+    [data-bs-theme="dark"] .progress {
+      background-color: #2e3237 !important;
+    }
+
+    .theme-btn {
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+      border: 1px solid var(--tblr-border-color);
+      background: transparent;
+      color: var(--tblr-secondary);
+      cursor: pointer;
+    }
+    .theme-btn:hover {
+      background: var(--tblr-bg-surface-secondary);
+      color: var(--tblr-body-color);
+    }
     .log-box {
-      background: #1c1f22;
+      background: #181a1d;
       color: #d8dde3;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12px;
@@ -65,7 +161,7 @@
       height: 120px;
       object-fit: cover;
       border-radius: 4px;
-      background: #2b2f34;
+      background: #272a2e;
       border: 1px solid var(--tblr-border-color);
     }
     .toast-area {
@@ -93,9 +189,10 @@
             <li class="nav-item"><a class="nav-link" href="#" data-tab="jobs">File &amp; Historique</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-tab="streamers">Streamers</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-tab="rattrapage">Rattrapage</a></li>
+            <li class="nav-item"><a class="nav-link" href="#" data-tab="settings">Paramètres</a></li>
             <li class="nav-item"><a class="nav-link" href="#" data-tab="logs">Logs</a></li>
           </ul>
-          <button id="theme-toggle" class="btn btn-sm btn-ghost-secondary" type="button" title="Basculer thème clair / sombre" onclick="toggleTheme()">Sombre</button>
+          <button id="theme-toggle" class="theme-btn" type="button" title="Basculer thème clair / sombre" aria-label="Basculer thème" onclick="toggleTheme()"></button>
         </div>
       </div>
     </header>
@@ -139,12 +236,18 @@
               <div class="col-sm-6 col-lg-3">
                 <div class="card">
                   <div class="card-body">
-                    <div class="subheader">Quota YouTube (jour)</div>
+                    <div class="d-flex justify-content-between align-items-center">
+                      <div class="subheader">Quota YouTube (jour)</div>
+                      <button class="btn btn-sm btn-link p-0 text-secondary" type="button" onclick="recheckYoutubeOAuth()" title="Revérifier le token OAuth">OAuth</button>
+                    </div>
                     <div class="h2 my-1" id="kpi-quota">...</div>
                     <div class="progress progress-sm mt-2">
                       <div class="progress-bar bg-primary" id="kpi-quota-bar" style="width: 0%"></div>
                     </div>
-                    <div class="text-secondary small mt-1" id="kpi-quota-reset">—</div>
+                    <div class="d-flex justify-content-between align-items-center mt-1 gap-1">
+                      <span class="text-secondary small" id="kpi-quota-reset">—</span>
+                      <span id="kpi-oauth-badge" class="badge bg-secondary-lt">OAuth...</span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -198,7 +301,7 @@
                     <tr>
                       <th>Date</th>
                       <th>Streamer</th>
-                      <th>Titre</th>
+                      <th>Titre &amp; progression</th>
                       <th>État</th>
                       <th>Liens</th>
                       <th class="text-end">Actions</th>
@@ -244,6 +347,9 @@
                       <label class="form-label">Date (JJ-MM-AAAA, optionnel)</label>
                       <input id="rat-vod-date" type="text" class="form-control" placeholder="ex. 19-12-2026" />
                     </div>
+                    <div class="text-secondary small mb-3">
+                      Le chat de la VOD est aussi récupéré automatiquement via l'API GraphQL Twitch (archive <code>[TwChat:...]</code> + miniatures calées sur les pics).
+                    </div>
                     <button class="btn btn-primary w-100" onclick="submitTwitchVod()">Lancer le téléchargement &amp; upload</button>
                   </div>
                 </div>
@@ -271,6 +377,95 @@
                         <tr><td colspan="4" class="text-secondary">Aucun scan effectué.</td></tr>
                       </tbody>
                     </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB: SETTINGS -->
+          <section id="tab-settings" class="d-none">
+            <div class="row row-cards">
+              <div class="col-lg-8">
+                <div class="card">
+                  <div class="card-header">
+                    <h3 class="card-title">Paramètres du DVR <span class="text-secondary small fw-normal">(rechargement à chaud dans <code>config.json</code>)</span></h3>
+                  </div>
+                  <div class="card-body">
+                    <div class="row g-3">
+                      <div class="col-md-6">
+                        <label class="form-label">Fenêtre de grâce concaténation (secondes)</label>
+                        <input id="set-concat-grace" type="number" class="form-control" min="0" max="3600" />
+                      </div>
+                      <div class="col-md-6">
+                        <label class="form-label">Durée max concaténation (secondes)</label>
+                        <input id="set-max-concat" type="number" class="form-control" min="600" max="43200" />
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Polling lives (secondes)</label>
+                        <input id="set-poll-interval" type="number" class="form-control" min="10" max="300" />
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Polling chapitres (secondes)</label>
+                        <input id="set-chapter-poll" type="number" class="form-control" min="30" max="600" />
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Durée max HLS (ex. 11h)</label>
+                        <input id="set-max-hls" type="text" class="form-control" placeholder="11h" />
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Seuil alerte disque (Go)</label>
+                        <input id="set-disk-min" type="number" step="0.5" class="form-control" min="1" />
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Seuil critique disque (Go)</label>
+                        <input id="set-disk-crit" type="number" step="0.5" class="form-control" min="0.5" />
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Pays bloqués (séparés par ,)</label>
+                        <input id="set-block-countries" type="text" class="form-control" placeholder="FR" />
+                      </div>
+                      <div class="col-md-6">
+                        <label class="form-label">Délai check copyright (secondes)</label>
+                        <input id="set-copy-delay" type="number" class="form-control" min="60" max="7200" />
+                      </div>
+                      <div class="col-md-6">
+                        <label class="form-label">Nb max vérifications copyright</label>
+                        <input id="set-copy-attempts" type="number" class="form-control" min="1" max="12" />
+                      </div>
+                      <div class="col-12 d-flex flex-wrap gap-4 pt-1">
+                        <label class="form-check form-switch">
+                          <input id="set-enable-vtt" class="form-check-input" type="checkbox" />
+                          <span class="form-check-label">Uploader les sous-titres chat (.vtt) sur YouTube (+400 unités/VOD)</span>
+                        </label>
+                        <label class="form-check form-switch">
+                          <input id="set-enable-mirror" class="form-check-input" type="checkbox" />
+                          <span class="form-check-label">Miroir auto Buzzheavier + Gofile si bloqué copyright</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="card-footer d-flex justify-content-end">
+                    <button class="btn btn-primary" onclick="saveSettings()">Enregistrer les paramètres</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="col-lg-4">
+                <div class="card">
+                  <div class="card-header"><h3 class="card-title">Diagnostics rapides</h3></div>
+                  <div class="card-body d-flex flex-column gap-3">
+                    <div>
+                      <div class="fw-medium mb-1">Webhook Discord</div>
+                      <div class="text-secondary small mb-2">Envoie un message de test sur le webhook configuré dans <code>.env</code>.</div>
+                      <button class="btn btn-outline-secondary w-100" onclick="testDiscord()">Tester le webhook Discord</button>
+                    </div>
+                    <hr class="my-0" />
+                    <div>
+                      <div class="fw-medium mb-1">Token OAuth YouTube</div>
+                      <div class="text-secondary small mb-2">Vérifie la validité de <code>request.token</code> sans l'écraser.</div>
+                      <button class="btn btn-outline-secondary w-100" onclick="recheckYoutubeOAuth(true)">Vérifier le token OAuth</button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -385,7 +580,7 @@
 
   <div class="toast-area" id="toast-area"></div>
 
-  <script src="https://cdn.jsdelivr.net/npm/@tabler/core@1.0.0-beta20/dist/js/tabler.min.js"></script>
+  <script src="/static/vendor/tabler.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

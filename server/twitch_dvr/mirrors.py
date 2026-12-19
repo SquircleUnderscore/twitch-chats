@@ -188,6 +188,17 @@ def _load_youtube_access_token(secrets_path, token_path, force_refresh=False):
     return new_token
 
 
+def check_youtube_oauth_health(secrets_path, token_path):
+    """Validate YouTube OAuth token (refreshing in memory only if needed) without modifying request.token."""
+    try:
+        tok = _load_youtube_access_token(secrets_path, token_path, force_refresh=False)
+        if tok:
+            return {"valid": True, "detail": "Token OAuth valide"}
+        return {"valid": False, "detail": "Token vide"}
+    except Exception as e:
+        return {"valid": False, "detail": str(e)}
+
+
 def check_youtube_video_status(video_id, secrets_path, token_path, block_countries=("FR",)):
     """Check YouTube copyright/region block status via videos.list (1 quota unit)."""
     if not video_id:

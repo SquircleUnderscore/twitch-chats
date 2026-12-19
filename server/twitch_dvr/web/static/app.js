@@ -4,15 +4,24 @@ let previewStreamerName = null;
 let streamerModalObj = null;
 let previewModalObj = null;
 
+const ICON_MOON = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`;
+const ICON_SUN = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`;
+
 function applyTheme(theme) {
   const html = document.documentElement;
   const btn = document.getElementById("theme-toggle");
   if (theme === "dark") {
     html.setAttribute("data-bs-theme", "dark");
-    if (btn) btn.textContent = "Clair";
+    if (btn) {
+      btn.innerHTML = ICON_SUN;
+      btn.title = "Passer au thème clair";
+    }
   } else {
     html.removeAttribute("data-bs-theme");
-    if (btn) btn.textContent = "Sombre";
+    if (btn) {
+      btn.innerHTML = ICON_MOON;
+      btn.title = "Passer au thème sombre";
+    }
   }
   localStorage.setItem("dvr_theme", theme);
 }
@@ -81,14 +90,55 @@ function switchTab(tab) {
   document.querySelectorAll("#mainTabs .nav-link").forEach(a => {
     a.classList.toggle("active", a.dataset.tab === tab);
   });
-  ["overview", "jobs", "streamers", "rattrapage", "logs"].forEach(name => {
+  ["overview", "jobs", "streamers", "rattrapage", "settings", "logs"].forEach(name => {
     document.getElementById(`tab-${name}`).classList.toggle("d-none", name !== tab);
   });
   if (tab === "overview") loadOverview();
   if (tab === "jobs") loadJobs();
   if (tab === "streamers") loadStreamers();
   if (tab === "rattrapage") { loadStreamersForSelect(); loadOrphans(); }
+  if (tab === "settings") loadSettings();
   if (tab === "logs") loadLogs();
+}
+
+function renderOAuthBadge(oauth) {
+  const el = document.getElementById("kpi-oauth-badge");
+  if (!el) return;
+  if (!oauth) {
+    el.className = "badge bg-secondary-lt";
+    el.textContent = "OAuth ?";
+    return;
+  }
+  if (oauth.valid) {
+    el.className = "badge bg-green-lt";
+    el.textContent = "OAuth OK";
+    el.title = oauth.detail || "Token OAuth valide";
+  } else {
+    el.className = "badge bg-red-lt";
+    el.textContent = "OAuth EXPIRÉ";
+    el.title = oauth.detail || "Token invalide";
+  }
+}
+
+async function recheckYoutubeOAuth(withToast = false) {
+  try {
+    const res = await (await api("/api/health/youtube", { method: "POST" })).json();
+    renderOAuthBadge(res);
+    if (withToast || !res.valid) {
+      showToast(res.valid ? "Token OAuth YouTube valide." : `Token invalide : ${res.detail}`, res.valid ? "success" : "error");
+    }
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function testDiscord() {
+  try {
+    await api("/api/test-discord", { method: "POST" });
+    showToast("Message de test envoyé sur Discord !");
+  } catch (e) {
+    showToast(e.message, "error");
+  }
 }
 
 async function loadOverview() {
@@ -126,7 +176,8 @@ async function loadOverview() {
     document.getElementById("kpi-quota-bar").style.width = `${q.used_percent}%`;
     const resetDate = q.next_reset_iso ? new Date(q.next_reset_iso).toLocaleTimeString("fr-FR", {hour:"2-digit", minute:"2-digit"}) : "09:00";
     document.getElementById("kpi-quota-reset").textContent =
-      `${q.uploads_today} upload(s) aujourd'hui • reset ~${resetDate}`;
+      `${q.uploads_today} upload(s) • reset ~${resetDate}`;
+    renderOAuthBadge(data.youtube_oauth);
 
     document.getElementById("last-refresh").textContent =
       "Maj " + new Date().toLocaleTimeString("fr-FR");
@@ -172,7 +223,7 @@ async function loadOverview() {
 
 function stateBadge(state) {
   const map = {
-    pending_download: ["bg-indigo-lt", "Téléchargement"],
+    pending_download: ["bg-secondary-lt", "Téléchargement"],
     pending_remux: ["bg-cyan-lt", "Remux / Concat"],
     pending_upload: ["bg-azure-lt", "Upload YouTube"],
     pending_copyright_check: ["bg-purple-lt", "Check copyright"],
@@ -204,6 +255,15 @@ async function loadJobs() {
       if (j.gofile_url) links.push(`<a class="badge bg-teal-lt text-decoration-none" target="_blank" href="${esc(j.gofile_url)}">Gofile</a>`);
       if (j.chat_gh_ref) links.push(`<span class="badge bg-purple-lt" title="${esc(j.chat_gh_ref)}">Chat GH</span>`);
 
+      let progHtml = "";
+      if (j.progress_label || (j.progress_pct !== null && j.progress_pct !== undefined)) {
+        const pct = (j.progress_pct !== null && j.progress_pct !== undefined) ? j.progress_pct : null;
+        progHtml = `<div class="mt-1">
+          <div class="text-secondary small">${esc(j.progress_label || "")}</div>
+          ${pct !== null ? `<div class="progress progress-sm mt-1" style="max-width:260px"><div class="progress-bar bg-primary" style="width:${pct}%"></div></div>` : ""}
+        </div>`;
+      }
+
       const errHtml = j.last_error ? `<div class="text-danger small mt-1">${esc(j.last_error.slice(0, 140))}</div>` : "";
       const retryNote = (j.next_retry_at && j.next_retry_at > Date.now() / 1000 && j.state !== "done" && j.state !== "failed")
         ? `<div class="text-secondary small">Prochain essai : ${fmtDate(j.next_retry_at)}</div>` : "";
@@ -220,7 +280,7 @@ async function loadJobs() {
       return `<tr>
         <td class="text-nowrap small">${fmtDate(j.created_at)}</td>
         <td><strong>${esc(j.streamer)}</strong></td>
-        <td><div>${esc(j.raw_title)}</div>${errHtml}${retryNote}</td>
+        <td><div>${esc(j.raw_title)}</div>${progHtml}${errHtml}${retryNote}</td>
         <td>${stateBadge(j.state)}</td>
         <td class="d-flex flex-wrap gap-1">${links.join("") || '<span class="text-secondary">—</span>'}</td>
         <td class="text-end text-nowrap"><div class="btn-list justify-content-end">${actions.join("")}</div></td>
@@ -282,7 +342,7 @@ async function loadStreamers() {
             </div>
             <div class="btn-list">
               <button class="btn btn-sm btn-outline-primary" onclick="openEditStreamerModal('${esc(s.name)}')">Modifier</button>
-              <button class="btn btn-sm btn-outline-info" onclick="openPreviewModal('${esc(s.name)}')">Aperçu miniature</button>
+              <button class="btn btn-sm btn-outline-secondary" onclick="openPreviewModal('${esc(s.name)}')">Aperçu miniature</button>
               <button class="btn btn-sm btn-outline-danger ms-auto" onclick="removeStreamer('${esc(s.name)}')">Supprimer</button>
             </div>
           </div>
@@ -418,7 +478,7 @@ async function loadOrphans() {
     }
     tbody.innerHTML = data.orphans.map(o => `<tr>
       <td><strong>${esc(o.streamer)}</strong></td>
-      <td class="small">${esc(o.filename)} ${o.has_vtt ? '<span class="badge bg-purple-lt">VTT</span>' : ''}</td>
+      <td class="small">${esc(o.filename)} ${o.has_vtt ? '<span class="badge bg-secondary-lt">VTT</span>' : ''}</td>
       <td class="text-nowrap">${fmtBytes(o.size_bytes)}</td>
       <td class="text-end">
         <button class="btn btn-sm btn-primary" onclick="enqueueOrphan('${esc(o.streamer)}', '${esc(o.file_path.replace(/'/g, "\\'"))}')">Injecter en file</button>
@@ -453,8 +513,53 @@ async function submitTwitchVod() {
     });
     document.getElementById("rat-vod-url").value = "";
     document.getElementById("rat-vod-title").value = "";
-    showToast("VOD ajoutée à la file (téléchargement yt-dlp + upload auto).");
+    showToast("VOD ajoutée à la file (téléchargement yt-dlp + chat VOD + upload auto).");
     switchTab("jobs");
+  } catch (e) { showToast(e.message, "error"); }
+}
+
+async function loadSettings() {
+  try {
+    const s = await (await api("/api/settings")).json();
+    document.getElementById("set-concat-grace").value = s.concat_grace_seconds;
+    document.getElementById("set-max-concat").value = s.max_concat_total_seconds;
+    document.getElementById("set-poll-interval").value = s.poll_interval_seconds;
+    document.getElementById("set-chapter-poll").value = s.chapter_poll_seconds;
+    document.getElementById("set-max-hls").value = s.max_hls_duration;
+    document.getElementById("set-disk-min").value = s.min_free_disk_gb;
+    document.getElementById("set-disk-crit").value = s.critical_free_disk_gb;
+    document.getElementById("set-block-countries").value = (s.copyright_block_countries || []).join(", ");
+    document.getElementById("set-copy-delay").value = s.copyright_check_delay_seconds;
+    document.getElementById("set-copy-attempts").value = s.copyright_check_max_attempts;
+    document.getElementById("set-enable-vtt").checked = !!s.enable_vtt_captions;
+    document.getElementById("set-enable-mirror").checked = !!s.enable_copyright_mirror;
+  } catch (e) { showToast(e.message, "error"); }
+}
+
+async function saveSettings() {
+  const countriesRaw = document.getElementById("set-block-countries").value;
+  const countries = countriesRaw.split(",").map(x => x.trim().toUpperCase()).filter(x => x.length === 2);
+  const payload = {
+    concat_grace_seconds: parseInt(document.getElementById("set-concat-grace").value, 10),
+    max_concat_total_seconds: parseInt(document.getElementById("set-max-concat").value, 10),
+    poll_interval_seconds: parseInt(document.getElementById("set-poll-interval").value, 10),
+    chapter_poll_seconds: parseInt(document.getElementById("set-chapter-poll").value, 10),
+    max_hls_duration: document.getElementById("set-max-hls").value.trim(),
+    min_free_disk_gb: parseFloat(document.getElementById("set-disk-min").value),
+    critical_free_disk_gb: parseFloat(document.getElementById("set-disk-crit").value),
+    copyright_block_countries: countries,
+    copyright_check_delay_seconds: parseInt(document.getElementById("set-copy-delay").value, 10),
+    copyright_check_max_attempts: parseInt(document.getElementById("set-copy-attempts").value, 10),
+    enable_vtt_captions: document.getElementById("set-enable-vtt").checked,
+    enable_copyright_mirror: document.getElementById("set-enable-mirror").checked,
+  };
+  try {
+    await api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    showToast("Paramètres enregistrés et rechargés automatiquement !");
   } catch (e) { showToast(e.message, "error"); }
 }
 
@@ -500,6 +605,7 @@ document.addEventListener("DOMContentLoaded", () => {
   loadOverview();
   setInterval(() => {
     if (currentTab === "overview") loadOverview();
+    else if (currentTab === "jobs") loadJobs();
     else if (currentTab === "logs") loadLogs();
   }, 5000);
 });

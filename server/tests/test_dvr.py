@@ -16,7 +16,7 @@ from PIL import Image
 import pytest
 
 from twitch_dvr.capture import _pump_streamlink_output
-from twitch_dvr.chat import compress_jsonl_to_gz, parse_twitch_irc_line
+from twitch_dvr.chat import compress_jsonl_to_gz, download_twitch_vod_chat, extract_twitch_vod_id, parse_twitch_irc_line
 from twitch_dvr.config import ConfigStore, load_config, save_config
 from twitch_dvr.db import DVRDatabase
 from twitch_dvr.media import merge_chapters_lists
@@ -500,3 +500,127 @@ def test_fastapi_admin_panel_endpoints(tmp_path, monkeypatch):
     assert client.get("/api/overview").status_code == 401
     assert client.get("/api/overview", auth=("admin", "wrong")).status_code == 401
     assert client.get("/api/overview", auth=("admin", "secret123")).status_code == 200
+
+
+def test_vod_chat_download_and_new_web_endpoints(tmp_path, monkeypatch):
+    assert extract_twitch_vod_id("https://www.twitch.tv/videos/234567890?filter=archives") == "234567890"
+    assert extract_twitch_vod_id("https://example.com/nope") is None
+
+    # Mock 2-page GQL VideoCommentsByOffsetOrCursor response
+    page_calls = [0]
+
+    def fake_vod_urlopen(req, timeout=20):
+        page_calls[0] += 1
+        if page_calls[0] == 1:
+            return FakeResp([{
+                "data": {
+                    "video": {
+                        "comments": {
+                            "edges": [{
+                                "cursor": "cur_1",
+                                "node": {
+                                    "id": "m1",
+                                    "contentOffsetSeconds": 5,
+                                    "commenter": {"displayName": "Alice", "login": "alice"},
+                                    "message": {
+                                        "userColor": "#FF00AA",
+                                        "userBadges": [{"setID": "subscriber", "version": "6"}],
+                                        "fragments": [
+                                            {"text": "😀 ", "emote": None},
+                                            {"text": "Kappa", "emote": {"emoteID": "25"}},
+                                        ],
+                                    },
+                                },
+                            }],
+                            "pageInfo": {"hasNextPage": True},
+                        }
+                    }
+                }
+            }])
+        return FakeResp([{
+            "data": {
+                "video": {
+                    "comments": {
+                        "edges": [{
+                            "cursor": "cur_2",
+                            "node": {
+                                "id": "m2",
+                                "contentOffsetSeconds": 18,
+                                "commenter": {"displayName": "Bob", "login": "bob"},
+                                "message": {
+                                    "userColor": "#00AAFF",
+                                    "userBadges": [],
+                                    "fragments": [{"text": "Salut <3", "emote": None}],
+                                },
+                            },
+                        }],
+                        "pageInfo": {"hasNextPage": False},
+                    }
+                }
+            }
+        }])
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_vod_urlopen)
+    gz_out = str(tmp_path / "vod_chat.json.gz")
+    vtt_out = str(tmp_path / "vod_chat.vtt")
+    prog = []
+    count, has_vtt = download_twitch_vod_chat(
+        "https://www.twitch.tv/videos/234567890",
+        "Zawa_Prod",
+        gz_out,
+        out_vtt_path=vtt_out,
+        progress_cb=lambda n: prog.append(n),
+    )
+    assert count == 2 and has_vtt is True and prog[-1] == 2
+    with gzip.open(gz_out, "rt", encoding="utf-8") as f:
+        data = json.load(f)
+    assert data["channel"] == "Zawa_Prod" and len(data["comments"]) == 2
+    assert data["comments"][0]["badges"] == [{"_id": "subscriber", "version": "6"}]
+    # "😀 " is 3 UTF-16 code units, "Kappa" is 5 -> [3, 8]
+    assert data["comments"][0]["message"]["emotes"] == [{"emoticon_id": "25", "start": 3, "end": 8}]
+    assert "&lt;3" in open(vtt_out, encoding="utf-8").read()
+
+    # Test new web endpoints + self-hosted Tabler CSS/JS
+    cfg_path, env_path, _ = _make_test_env(tmp_path)
+    monkeypatch.delenv("WEB_ADMIN_PASSWORD", raising=False)
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/0/fake")
+    monkeypatch.setenv("DISCORD_USER_ID", "123456")
+    monkeypatch.setattr("twitch_dvr.web.app.check_youtube_oauth_health", lambda *a, **k: {"valid": True, "detail": "OK"})
+    monkeypatch.setattr("twitch_dvr.notify.DiscordNotifier.notify_error", lambda self, *a, **k: True)
+
+    app = create_app(config_path=cfg_path, env_path=env_path)
+    client = TestClient(app)
+
+    assert client.get("/static/vendor/tabler.min.css").status_code == 200
+    assert client.get("/static/vendor/tabler.min.js").status_code == 200
+    assert "tabler.min.css" in client.get("/").text
+    assert "cdn.jsdelivr.net" not in client.get("/").text
+
+    s = client.get("/api/settings").json()
+    assert s["concat_grace_seconds"] == 600
+    up = client.put("/api/settings", json={"concat_grace_seconds": 300, "enable_vtt_captions": False, "copyright_block_countries": ["fr", "be"]})
+    assert up.status_code == 200
+    s2 = up.json()["settings"]
+    assert s2["concat_grace_seconds"] == 300 and s2["enable_vtt_captions"] is False and s2["copyright_block_countries"] == ["FR", "BE"]
+
+    assert client.post("/api/health/youtube").json()["valid"] is True
+    assert client.post("/api/test-discord").json()["ok"] is True
+
+    # Test FFmpeg progress reporting inside _handle_remux
+    seg = str(tmp_path / "prog.ts")
+    _make_ts(seg, 3, "640x360")
+    cfg = load_config(cfg_path)
+    db = DVRDatabase(cfg["root_dir"])
+    job = {
+        "streamer": "Zawa_Prod",
+        "raw_title": "ProgTest",
+        "date_str": "19-12-2026",
+        "raw_file": seg,
+        "opt_file": str(tmp_path / "prog.mp4"),
+        "segments": [],
+        "state": "pending_remux",
+    }
+    db.enqueue(job)
+    _handle_remux(job, cfg, db, FakeNotifier())
+    assert db.get_job(job["job_id"])["state"] == "pending_upload"
+    assert db.get_job(job["job_id"]).get("progress_label") == ""

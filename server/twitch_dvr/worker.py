@@ -4,11 +4,14 @@ from datetime import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 
+from twitch_dvr.chat import download_twitch_vod_chat, extract_twitch_vod_id
 from twitch_dvr.media import (
     merge_chapters_lists,
     merge_chat_gz_files,
@@ -119,8 +122,91 @@ def _split_job_into_parts(job, valid_segments, db, notifier, reason_msg, error_d
     )
 
 
+def _update_job_progress(db, job, pct, label, last_push_ref, force=False):
+    """Persist throttled (max 1 write / 2s) live progress percentage and status label."""
+    now = time.monotonic()
+    if not force and (now - last_push_ref[0]) < 2.0:
+        return
+    last_push_ref[0] = now
+    if pct is not None:
+        job["progress_pct"] = max(0, min(100, int(round(pct))))
+    else:
+        job["progress_pct"] = None
+    job["progress_label"] = str(label or "")
+    try:
+        db.save(job)
+    except Exception:
+        pass
+
+
+def _clear_job_progress(job):
+    job["progress_pct"] = None
+    job["progress_label"] = ""
+
+
+def _run_ffmpeg_with_progress(cmd, total_duration_sec, db, job, label_prefix, timeout=3600):
+    """Run ffmpeg with -progress pipe:1 -nostats and stream progress into SQLite."""
+    # Insert -progress pipe:1 -nostats right after ffmpeg binary
+    full_cmd = [cmd[0], "-progress", "pipe:1", "-nostats"] + cmd[1:]
+    stderr_lines = []
+    last_push = [0.0]
+    _update_job_progress(db, job, 0, f"{label_prefix} 0%", last_push, force=True)
+
+    proc = subprocess.Popen(
+        full_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    def _read_stderr():
+        try:
+            for line in iter(proc.stderr.readline, ""):
+                stderr_lines.append(line)
+                if len(stderr_lines) > 200:
+                    del stderr_lines[:50]
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+    err_thread = threading.Thread(target=_read_stderr, daemon=True)
+    err_thread.start()
+
+    try:
+        for raw_line in iter(proc.stdout.readline, ""):
+            line = raw_line.strip()
+            if line.startswith("out_time_us=") and total_duration_sec and total_duration_sec > 0:
+                try:
+                    us = int(line.split("=", 1)[1])
+                    if us > 0:
+                        pct = min(99, (us / 1_000_000.0) / total_duration_sec * 100.0)
+                        _update_job_progress(db, job, pct, f"{label_prefix} {int(pct)}%", last_push)
+                except ValueError:
+                    pass
+            elif line == "progress=end":
+                _update_job_progress(db, job, 100, f"{label_prefix} 100%", last_push, force=True)
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        err_thread.join(timeout=2)
+        return subprocess.CompletedProcess(full_cmd, returncode=1, stdout="", stderr="ffmpeg timeout")
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    err_thread.join(timeout=5)
+    return subprocess.CompletedProcess(full_cmd, returncode=rc, stdout="", stderr="".join(stderr_lines))
+
+
 def _handle_download(job, cfg, db, notifier):
-    """Download a Twitch VOD via yt-dlp (triggered from the Rattrapage admin tab)."""
+    """Download a Twitch VOD via yt-dlp (+ optional VOD chat via GQL) with live progress."""
     streamer = job["streamer"]
     vod_url = job.get("source_vod_url", "").strip()
     if not vod_url:
@@ -130,9 +216,11 @@ def _handle_download(job, cfg, db, notifier):
     yt_dlp_path = cfg.get("yt_dlp_path", "/usr/local/bin/yt-dlp")
     streamer_dir = os.path.join(cfg["root_dir"], streamer)
     os.makedirs(streamer_dir, exist_ok=True)
+    last_push = [0.0]
 
     # Probe title if user left title blank
     if not job.get("raw_title") or job["raw_title"] == "VOD Rattrapage":
+        _update_job_progress(db, job, 0, "Lecture infos VOD...", last_push, force=True)
         try:
             probe = subprocess.run(
                 [yt_dlp_path, "--print", "%(title)s", "--no-warnings", vod_url],
@@ -145,6 +233,7 @@ def _handle_download(job, cfg, db, notifier):
 
     safe_title = sanitize_filename(job.get("raw_title", "VOD"))
     date_str = job.get("date_str") or datetime.now().strftime("%d-%m-%Y")
+    file_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     base_name = f"{safe_title}_{date_str}_rattrapage"
     counter = 1
     orig = base_name
@@ -154,24 +243,75 @@ def _handle_download(job, cfg, db, notifier):
 
     opt_file = os.path.join(streamer_dir, f"{base_name}.mp4")
     thumb_file = os.path.join(streamer_dir, f"{base_name}.jpg")
+    chat_gz_file = os.path.join(streamer_dir, f"{streamer}_{file_ts}_rattrapage.json.gz")
+    chat_vtt_file = os.path.join(streamer_dir, f"{base_name}_chat.vtt")
 
     logging.info(f"[{streamer}] Telechargement rattrapage yt-dlp : {vod_url}")
     cmd = [
         yt_dlp_path,
+        "--newline",
+        "--progress",
         "--no-part",
         "-f", "bestvideo+bestaudio/best",
         "--merge-output-format", "mp4",
         "-o", opt_file,
         vod_url,
     ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=14400)
-    except Exception as e:
-        res = subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr=str(e))
+    pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+    out_tail = []
+    _update_job_progress(db, job, 0, "Téléchargement yt-dlp 0%", last_push, force=True)
 
-    if res.returncode == 0 and os.path.exists(opt_file) and os.path.getsize(opt_file) > 0:
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
+        for raw_line in iter(proc.stdout.readline, ""):
+            line = raw_line.strip()
+            if not line:
+                continue
+            out_tail.append(line)
+            if len(out_tail) > 50:
+                del out_tail[:10]
+            m = pct_re.search(line)
+            if m:
+                pct_val = float(m.group(1))
+                _update_job_progress(db, job, pct_val, f"Téléchargement yt-dlp {int(pct_val)}%", last_push)
+        rc = proc.wait(timeout=14400)
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    except Exception as e:
+        rc = 1
+        out_tail.append(str(e))
+
+    if rc == 0 and os.path.exists(opt_file) and os.path.getsize(opt_file) > 0:
         job["opt_file"] = opt_file
         job["thumb_file"] = thumb_file
+
+        # Try downloading Twitch VOD chat (non-fatal)
+        if extract_twitch_vod_id(vod_url):
+            _update_job_progress(db, job, None, "Téléchargement chat VOD...", last_push, force=True)
+            try:
+                enable_vtt = bool(cfg.get("enable_vtt_captions", True))
+                count, has_vtt = download_twitch_vod_chat(
+                    vod_url,
+                    streamer,
+                    chat_gz_file,
+                    out_vtt_path=(chat_vtt_file if enable_vtt else None),
+                    progress_cb=lambda n: _update_job_progress(
+                        db, job, None, f"Chat VOD ({n} msgs)...", last_push
+                    ),
+                )
+                if count > 0 and os.path.exists(chat_gz_file):
+                    job["chat_gz_file"] = chat_gz_file
+                    logging.info(f"[{streamer}] Chat VOD recupere : {count} message(s).")
+                if has_vtt and os.path.exists(chat_vtt_file):
+                    job["chat_file"] = chat_vtt_file
+            except Exception as ce:
+                logging.warning(f"[{streamer}] Impossible de recuperer le chat VOD ({vod_url}) : {ce}")
+
+        _clear_job_progress(job)
         job["state"] = "pending_upload"
         job["next_retry_at"] = 0.0
         job["last_error"] = ""
@@ -179,7 +319,8 @@ def _handle_download(job, cfg, db, notifier):
         logging.info(f"[{streamer}] Telechargement rattrapage termine ({os.path.basename(opt_file)}).")
         return
 
-    err_tail = (res.stderr or res.stdout or "")[-600:]
+    _clear_job_progress(job)
+    err_tail = "\n".join(out_tail)[-600:]
     logging.error(f"[{streamer}] Echec telechargement yt-dlp : {err_tail}")
     notifier.notify_error(
         "rattrapage_download_failed",
@@ -208,6 +349,7 @@ def _handle_remux_single(job, raw_file, opt_file, cfg, db, notifier):
         return
 
     logging.info(f"[{streamer}] Conversion FFmpeg en cours...")
+    total_dur = get_video_duration(raw_file, cfg["ffprobe_path"]) or 0.0
     cmd_optimize = [
         cfg["ffmpeg_path"],
         "-y",
@@ -219,12 +361,13 @@ def _handle_remux_single(job, raw_file, opt_file, cfg, db, notifier):
         opt_file,
     ]
     try:
-        result = subprocess.run(cmd_optimize, capture_output=True, text=True, timeout=3600)
+        result = _run_ffmpeg_with_progress(cmd_optimize, total_dur, db, job, "FFmpeg remux", timeout=3600)
     except Exception as e:
         result = subprocess.CompletedProcess(cmd_optimize, returncode=1, stdout="", stderr=str(e))
 
     if result.returncode == 0 and os.path.exists(opt_file) and os.path.getsize(opt_file) > 0:
         _safe_remove(raw_file)
+        _clear_job_progress(job)
         job["segments"] = []
         job["state"] = "pending_upload"
         job["next_retry_at"] = 0.0
@@ -232,6 +375,8 @@ def _handle_remux_single(job, raw_file, opt_file, cfg, db, notifier):
         db.save(job)
         logging.info(f"[{streamer}] VOD prete ({os.path.basename(opt_file)}).")
         return
+
+    _clear_job_progress(job)
 
     job["remux_attempts"] = job.get("remux_attempts", 0) + 1
     err_tail = (result.stderr or "")[-600:]
@@ -339,12 +484,14 @@ def _handle_remux(job, cfg, db, notifier):
             "-movflags", "+faststart",
             opt_file,
         ]
+        total_concat_dur = sum(max(0.0, d) for d in durations)
         try:
-            result = subprocess.run(cmd_concat, capture_output=True, text=True, timeout=3600)
+            result = _run_ffmpeg_with_progress(cmd_concat, total_concat_dur, db, job, "FFmpeg concat", timeout=3600)
         except Exception as e:
             result = subprocess.CompletedProcess(cmd_concat, returncode=1, stdout="", stderr=str(e))
     finally:
         _safe_remove(concat_list_path)
+    _clear_job_progress(job)
 
     if result.returncode == 0 and os.path.exists(opt_file) and os.path.getsize(opt_file) > 0:
         offsets = []
@@ -478,7 +625,9 @@ def _handle_upload(job, cfg, db, notifier):
         return
 
     has_thumbnail = job.get("has_thumbnail", False) and os.path.exists(thumb_file)
+    last_push = [0.0]
     if not has_thumbnail and thumb_file:
+        _update_job_progress(db, job, None, "Génération miniature...", last_push, force=True)
         logging.info(f"[{streamer}] Creation de la miniature...")
         try:
             has_thumbnail = generate_pro_thumbnail(
@@ -513,6 +662,7 @@ def _handle_upload(job, cfg, db, notifier):
 
     if not chat_gh_ref and chat_gz_file and os.path.exists(chat_gz_file):
         if github_repo and github_token:
+            _update_job_progress(db, job, None, "Upload chat GitHub...", last_push, force=True)
             logging.info(f"[{streamer}] Upload du chat vers GitHub Releases...")
             gh_ref, gh_err = upload_chat_to_github(chat_gz_file, github_repo, github_token)
             if gh_ref:
@@ -595,11 +745,13 @@ def _handle_upload(job, cfg, db, notifier):
     if use_vtt:
         cmd_upload.extend(["-caption", chat_file])
 
+    _update_job_progress(db, job, None, "Upload YouTube en cours...", last_push, force=True)
     logging.info(f"[{streamer}] Debut de l'upload YouTube : {yt_title}")
     try:
         upload_result = subprocess.run(cmd_upload, capture_output=True, text=True)
     except Exception as e:
         upload_result = subprocess.CompletedProcess(cmd_upload, returncode=1, stdout="", stderr=str(e))
+    _clear_job_progress(job)
 
     if upload_result.returncode == 0:
         yt_video_id = _extract_yt_video_id(meta_json_path)
