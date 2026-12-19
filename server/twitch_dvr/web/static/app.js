@@ -4,6 +4,24 @@ let previewStreamerName = null;
 let streamerModalObj = null;
 let previewModalObj = null;
 
+function applyTheme(theme) {
+  const html = document.documentElement;
+  const btn = document.getElementById("theme-toggle");
+  if (theme === "dark") {
+    html.setAttribute("data-bs-theme", "dark");
+    if (btn) btn.textContent = "Clair";
+  } else {
+    html.removeAttribute("data-bs-theme");
+    if (btn) btn.textContent = "Sombre";
+  }
+  localStorage.setItem("dvr_theme", theme);
+}
+
+function toggleTheme() {
+  const isDark = document.documentElement.getAttribute("data-bs-theme") === "dark";
+  applyTheme(isDark ? "light" : "dark");
+}
+
 function esc(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -459,6 +477,7 @@ async function loadLogs() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  applyTheme(localStorage.getItem("dvr_theme") || "light");
   streamerModalObj = new bootstrap.Modal(document.getElementById("streamerModal"));
   previewModalObj = new bootstrap.Modal(document.getElementById("previewModal"));
 
