@@ -1,0 +1,513 @@
+"""FastAPI admin API and static frontend serving for Twitch DVR."""
+
+from datetime import datetime
+import io
+import os
+import re
+import secrets
+import time
+from typing import Optional
+
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+from pydantic import BaseModel
+
+from twitch_dvr.config import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_ENV_PATH,
+    ConfigStore,
+    load_dotenv,
+)
+from twitch_dvr.db import ACTIVE_STATES, DVRDatabase
+from twitch_dvr.thumbnail import generate_preview_thumbnail
+from twitch_dvr.utils import _safe_remove, get_disk_stats, sanitize_filename
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
+COLOR_RE = re.compile(r"^(#[0-9A-Fa-f]{3,6}|[a-zA-Z]{3,20})$")
+
+_security = HTTPBasic(auto_error=False)
+
+
+class StreamerCreate(BaseModel):
+    name: str
+    playlist_id: str = ""
+    text_color: str = "white"
+    bg_darken: float = 0.5
+    enabled: bool = True
+    create_white_bg: bool = False
+
+
+class StreamerUpdate(BaseModel):
+    playlist_id: Optional[str] = None
+    text_color: Optional[str] = None
+    bg_darken: Optional[float] = None
+    enabled: Optional[bool] = None
+
+
+class PreviewRequest(BaseModel):
+    title: str = "APERCU MINIATURE STREAM EN DIRECT"
+    text_color: Optional[str] = None
+    bg_darken: Optional[float] = None
+
+
+class LocalRattrapageRequest(BaseModel):
+    streamer: str
+    file_path: str
+    title: Optional[str] = None
+    date_str: Optional[str] = None
+
+
+class TwitchVodRequest(BaseModel):
+    streamer: str
+    vod_url: str
+    title: Optional[str] = None
+    date_str: Optional[str] = None
+
+
+def _tail_file(path, max_lines=200, level_filter=None):
+    if not path or not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return []
+    if level_filter and level_filter.upper() in ("INFO", "WARNING", "ERROR"):
+        token = f"[{level_filter.upper()}]"
+        lines = [ln for ln in lines if token in ln]
+    return [ln.rstrip("\r\n") for ln in lines[-max_lines:]]
+
+
+def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
+    load_dotenv(env_path)
+    config_store = ConfigStore(config_path)
+    cfg = config_store.get()
+    db = DVRDatabase(cfg["root_dir"])
+    db.migrate_legacy_queue()
+
+    app = FastAPI(title="Twitch DVR Admin", docs_url="/api/docs", redoc_url=None)
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    def require_auth(credentials: Optional[HTTPBasicCredentials] = Depends(_security)):
+        password = os.environ.get("WEB_ADMIN_PASSWORD", "").strip()
+        if not password:
+            return True
+        if credentials is None or not secrets.compare_digest(credentials.password or "", password):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentification requise",
+                headers={"WWW-Authenticate": 'Basic realm="Twitch DVR Admin"'},
+            )
+        return True
+
+    def _get_cfg():
+        config_store.reload_if_changed()
+        return config_store.get()
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(_auth: bool = Depends(require_auth)):
+        with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
+            return HTMLResponse(content=f.read())
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "time": time.time()}
+
+    @app.get("/api/overview")
+    def overview(_auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        hb = db.get_heartbeat("dvr")
+        live_map = db.get_all_live_statuses()
+        streamers_rows = []
+        live_count = 0
+        recording_count = 0
+
+        for name, scfg in c.get("streamers", {}).items():
+            st = live_map.get(name, {})
+            is_live = bool(st.get("is_live", False))
+            phase = st.get("phase", "idle")
+            if is_live:
+                live_count += 1
+            if phase == "recording":
+                recording_count += 1
+            streamers_rows.append({
+                "name": name,
+                "enabled": bool(scfg.get("enabled", True)),
+                "text_color": scfg.get("text_color", "white"),
+                "playlist_id": scfg.get("playlist_id", ""),
+                "is_live": is_live,
+                "title": st.get("title", ""),
+                "game_name": st.get("game_name", ""),
+                "phase": phase,
+                "segment_index": st.get("segment_index", 0),
+                "recording_bytes": st.get("recording_bytes", 0),
+                "recording_seconds": st.get("recording_seconds", 0.0),
+                "ad_breaks": st.get("ad_breaks", 0),
+                "ad_paused_seconds": st.get("ad_paused_seconds", 0.0),
+                "grace_until": st.get("grace_until", 0.0),
+                "updated_at": st.get("updated_at", 0.0),
+            })
+
+        return {
+            "now": time.time(),
+            "dvr": hb,
+            "disk": get_disk_stats(c["root_dir"]),
+            "disk_thresholds": {
+                "min_free_gb": c.get("min_free_disk_gb", 20),
+                "critical_free_gb": c.get("critical_free_disk_gb", 5),
+            },
+            "quota": db.get_today_quota_summary(),
+            "counts": db.get_job_counts(),
+            "live_count": live_count,
+            "recording_count": recording_count,
+            "streamers": streamers_rows,
+        }
+
+    # --- Jobs & History ---
+
+    @app.get("/api/jobs")
+    def list_jobs(
+        state: Optional[str] = Query(default=None),
+        streamer: Optional[str] = Query(default=None),
+        q: Optional[str] = Query(default=None),
+        limit: int = Query(default=150, ge=1, le=500),
+        _auth: bool = Depends(require_auth),
+    ):
+        jobs = db.list_all_jobs(state=state, streamer=streamer, query=q, limit=limit)
+        for j in jobs:
+            opt_path = j.get("opt_file", "")
+            j["has_local_mp4"] = bool(opt_path and os.path.exists(opt_path))
+        return {"jobs": jobs, "counts": db.get_job_counts()}
+
+    @app.post("/api/jobs/{job_id}/retry")
+    def retry_job(job_id: str, _auth: bool = Depends(require_auth)):
+        job = db.retry_now(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job introuvable")
+        return {"status": "ok", "job": job}
+
+    @app.post("/api/jobs/{job_id}/mirror")
+    def force_mirror(job_id: str, _auth: bool = Depends(require_auth)):
+        res = db.force_mirror_now(job_id)
+        if res is None:
+            raise HTTPException(status_code=404, detail="Job introuvable")
+        if res is False:
+            raise HTTPException(status_code=400, detail="Le fichier .mp4 local n'existe plus pour ce job.")
+        return {"status": "ok", "job": res}
+
+    @app.delete("/api/jobs/{job_id}")
+    def delete_job(
+        job_id: str,
+        delete_files: bool = Query(default=False),
+        _auth: bool = Depends(require_auth),
+    ):
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job introuvable")
+        if delete_files:
+            for key in ("raw_file", "opt_file", "chat_file", "chat_gz_file", "thumb_file"):
+                _safe_remove(job.get(key, ""))
+            for seg in job.get("segments") or []:
+                for key in ("raw_file", "chat_file", "chat_gz_file"):
+                    _safe_remove(seg.get(key, ""))
+        db.remove(job_id)
+        return {"status": "deleted", "job_id": job_id}
+
+    # --- Streamers & Thumbnails ---
+
+    @app.get("/api/streamers")
+    def list_streamers(_auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        items = []
+        for name, scfg in c.get("streamers", {}).items():
+            bg_file = os.path.basename(scfg.get("base_image", "")) if scfg.get("base_image") else ""
+            bg_path = scfg.get("base_image_path", "")
+            items.append({
+                "name": name,
+                "playlist_id": scfg.get("playlist_id", ""),
+                "text_color": scfg.get("text_color", "white"),
+                "bg_darken": scfg.get("bg_darken", 0.5),
+                "enabled": bool(scfg.get("enabled", True)),
+                "base_image": bg_file,
+                "has_background": bool(bg_path and os.path.exists(bg_path)),
+                "background_url": f"/api/backgrounds/{bg_file}" if bg_file else None,
+            })
+        return {"streamers": items}
+
+    @app.get("/api/backgrounds/{filename}")
+    def get_background(filename: str, _auth: bool = Depends(require_auth)):
+        safe_name = os.path.basename(filename)
+        if safe_name != filename or ".." in filename or "/" in filename:
+            raise HTTPException(status_code=400, detail="Nom de fichier invalide")
+        c = _get_cfg()
+        full = os.path.join(c["backgrounds_dir"], safe_name)
+        if not os.path.exists(full):
+            raise HTTPException(status_code=404, detail="Image introuvable")
+        return FileResponse(full, headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/streamers")
+    def create_streamer(body: StreamerCreate, _auth: bool = Depends(require_auth)):
+        name = body.name.strip()
+        if not STREAMER_RE.match(name):
+            raise HTTPException(status_code=400, detail="Login Twitch invalide (lettres, chiffres, _ uniquement)")
+        if not COLOR_RE.match(body.text_color.strip()):
+            raise HTTPException(status_code=400, detail="Couleur invalide (ex. #0ACEFF ou yellow)")
+
+        c = _get_cfg()
+        if name in c.get("streamers", {}):
+            raise HTTPException(status_code=409, detail="Ce streamer existe deja")
+
+        bg_filename = f"{name.lower()}.jpg"
+        bg_path = os.path.join(c["backgrounds_dir"], bg_filename)
+        if body.create_white_bg or not os.path.exists(bg_path):
+            os.makedirs(c["backgrounds_dir"], exist_ok=True)
+            color = (255, 255, 255) if body.create_white_bg else (28, 32, 44)
+            Image.new("RGB", (1280, 720), color).save(bg_path, format="JPEG", quality=92)
+
+        def _mutate(cfg_dict):
+            cfg_dict.setdefault("streamers", {})[name] = {
+                "playlist_id": body.playlist_id.strip(),
+                "base_image": bg_filename,
+                "text_color": body.text_color.strip(),
+                "bg_darken": float(body.bg_darken),
+                "enabled": bool(body.enabled),
+            }
+
+        config_store.update(_mutate)
+        return {"status": "created", "name": name}
+
+    @app.put("/api/streamers/{name}")
+    def update_streamer(name: str, body: StreamerUpdate, _auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        if name not in c.get("streamers", {}):
+            raise HTTPException(status_code=404, detail="Streamer introuvable")
+        if body.text_color is not None and not COLOR_RE.match(body.text_color.strip()):
+            raise HTTPException(status_code=400, detail="Couleur invalide")
+
+        def _mutate(cfg_dict):
+            sc = cfg_dict["streamers"][name]
+            if body.playlist_id is not None:
+                sc["playlist_id"] = body.playlist_id.strip()
+            if body.text_color is not None:
+                sc["text_color"] = body.text_color.strip()
+            if body.bg_darken is not None:
+                sc["bg_darken"] = max(0.0, min(1.0, float(body.bg_darken)))
+            if body.enabled is not None:
+                sc["enabled"] = bool(body.enabled)
+
+        config_store.update(_mutate)
+        return {"status": "updated", "name": name}
+
+    @app.post("/api/streamers/{name}/background")
+    async def upload_background(name: str, file: UploadFile = File(...), _auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        if name not in c.get("streamers", {}):
+            raise HTTPException(status_code=404, detail="Streamer introuvable")
+
+        raw = await file.read()
+        if not raw or len(raw) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Image vide ou trop lourde (max 15 Mo)")
+
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                rgb = im.convert("RGB")
+                os.makedirs(c["backgrounds_dir"], exist_ok=True)
+                bg_filename = f"{name.lower()}.jpg"
+                dest = os.path.join(c["backgrounds_dir"], bg_filename)
+                rgb.save(dest, format="JPEG", quality=92, optimize=True)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Image invalide : {e}")
+
+        def _mutate(cfg_dict):
+            cfg_dict["streamers"][name]["base_image"] = bg_filename
+
+        config_store.update(_mutate)
+        return {"status": "uploaded", "base_image": bg_filename}
+
+    @app.delete("/api/streamers/{name}")
+    def delete_streamer(name: str, _auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        if name not in c.get("streamers", {}):
+            raise HTTPException(status_code=404, detail="Streamer introuvable")
+
+        def _mutate(cfg_dict):
+            cfg_dict["streamers"].pop(name, None)
+
+        config_store.update(_mutate)
+        db.remove_live_status(name)
+        return {"status": "deleted", "name": name}
+
+    @app.post("/api/streamers/{name}/preview-thumbnail")
+    def preview_thumbnail(name: str, body: PreviewRequest, _auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        scfg = c.get("streamers", {}).get(name)
+        if not scfg:
+            raise HTTPException(status_code=404, detail="Streamer introuvable")
+        color = (body.text_color or scfg.get("text_color") or "white").strip()
+        darken = body.bg_darken if body.bg_darken is not None else scfg.get("bg_darken", 0.5)
+        jpg_bytes = generate_preview_thumbnail(
+            title=body.title,
+            streamer=name,
+            base_bg=scfg.get("base_image_path", ""),
+            text_color=color,
+            bg_darken=darken,
+        )
+        return Response(content=jpg_bytes, media_type="image/jpeg")
+
+    # --- Rattrapage ---
+
+    @app.get("/api/rattrapage/orphans")
+    def list_orphan_files(_auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        root_dir = c["root_dir"]
+        active_jobs = db.list_all_jobs(state="active", limit=500)
+        tracked = set()
+        for j in active_jobs:
+            for k in ("raw_file", "opt_file"):
+                p = j.get(k)
+                if p:
+                    tracked.add(os.path.abspath(p))
+            for seg in j.get("segments") or []:
+                p = seg.get("raw_file")
+                if p:
+                    tracked.add(os.path.abspath(p))
+
+        orphans = []
+        for streamer in c.get("streamers", {}).keys():
+            sdir = os.path.join(root_dir, streamer)
+            if not os.path.isdir(sdir):
+                continue
+            for entry in sorted(os.listdir(sdir)):
+                if not (entry.endswith(".mp4") or entry.endswith(".ts")):
+                    continue
+                full = os.path.abspath(os.path.join(sdir, entry))
+                if full in tracked:
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                stem = os.path.splitext(entry)[0]
+                vtt_candidate = os.path.join(sdir, f"{stem}_chat.vtt")
+                orphans.append({
+                    "streamer": streamer,
+                    "filename": entry,
+                    "file_path": full,
+                    "size_bytes": st.st_size,
+                    "modified_at": st.st_mtime,
+                    "has_vtt": os.path.exists(vtt_candidate),
+                })
+
+        orphans.sort(key=lambda x: x["modified_at"], reverse=True)
+        return {"orphans": orphans}
+
+    @app.post("/api/rattrapage/enqueue-local")
+    def enqueue_local_rattrapage(body: LocalRattrapageRequest, _auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        if body.streamer not in c.get("streamers", {}):
+            raise HTTPException(status_code=400, detail="Streamer inconnu dans config.json")
+        root_abs = os.path.abspath(c["root_dir"])
+        target_abs = os.path.abspath(body.file_path)
+        if not target_abs.startswith(root_abs + os.sep):
+            raise HTTPException(status_code=400, detail="Chemin hors du dossier replay interdit")
+        if not os.path.exists(target_abs):
+            raise HTTPException(status_code=404, detail="Fichier introuvable")
+        if not (target_abs.endswith(".mp4") or target_abs.endswith(".ts")):
+            raise HTTPException(status_code=400, detail="Seuls les fichiers .mp4 et .ts sont pris en charge")
+
+        stem, ext = os.path.splitext(target_abs)
+        title = (body.title or os.path.basename(stem)).strip()
+        date_str = (body.date_str or datetime.now().strftime("%d-%m-%Y")).strip()
+        vtt_path = f"{stem}_chat.vtt" if os.path.exists(f"{stem}_chat.vtt") else ""
+
+        if ext == ".ts":
+            job = {
+                "streamer": body.streamer,
+                "raw_title": title,
+                "date_str": date_str,
+                "raw_file": target_abs,
+                "opt_file": f"{stem}.mp4",
+                "chat_file": vtt_path,
+                "chat_gz_file": "",
+                "thumb_file": f"{stem}.jpg",
+                "chapters_list": [],
+                "segments": [],
+                "state": "pending_remux",
+            }
+        else:
+            job = {
+                "streamer": body.streamer,
+                "raw_title": title,
+                "date_str": date_str,
+                "raw_file": "",
+                "opt_file": target_abs,
+                "chat_file": vtt_path,
+                "chat_gz_file": "",
+                "thumb_file": f"{stem}.jpg",
+                "chapters_list": [],
+                "segments": [],
+                "state": "pending_upload",
+            }
+
+        job_id = db.enqueue(job)
+        return {"status": "enqueued", "job_id": job_id, "job": db.get_job(job_id)}
+
+    @app.post("/api/rattrapage/twitch-vod")
+    def enqueue_twitch_vod(body: TwitchVodRequest, _auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        if body.streamer not in c.get("streamers", {}):
+            raise HTTPException(status_code=400, detail="Streamer inconnu dans config.json")
+        vod_url = body.vod_url.strip()
+        if not (vod_url.startswith("https://") or vod_url.startswith("http://")):
+            raise HTTPException(status_code=400, detail="URL invalide")
+
+        date_str = (body.date_str or datetime.now().strftime("%d-%m-%Y")).strip()
+        job = {
+            "streamer": body.streamer,
+            "raw_title": (body.title or "VOD Rattrapage").strip(),
+            "date_str": date_str,
+            "source_vod_url": vod_url,
+            "raw_file": "",
+            "opt_file": "",
+            "chat_file": "",
+            "chat_gz_file": "",
+            "thumb_file": "",
+            "chapters_list": [],
+            "segments": [],
+            "state": "pending_download",
+        }
+        job_id = db.enqueue(job)
+        return {"status": "enqueued", "job_id": job_id, "job": db.get_job(job_id)}
+
+    # --- Logs ---
+
+    @app.get("/api/logs")
+    def get_logs(
+        lines: int = Query(default=200, ge=10, le=1000),
+        level: Optional[str] = Query(default=None),
+        _auth: bool = Depends(require_auth),
+    ):
+        c = _get_cfg()
+        rec_log = os.path.join(c["root_dir"], "recorder.log")
+        mir_log = os.path.join(c["root_dir"], "mirror_links.log")
+        return {
+            "recorder": _tail_file(rec_log, max_lines=lines, level_filter=level),
+            "mirrors": _tail_file(mir_log, max_lines=100),
+        }
+
+    return app
+
+
+def run_server(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
+    import uvicorn
+
+    load_dotenv(env_path)
+    cfg = ConfigStore(config_path).get()
+    host = cfg.get("web_host", "0.0.0.0")
+    port = int(cfg.get("web_port", 8090))
+    app = create_app(config_path=config_path, env_path=env_path)
+    uvicorn.run(app, host=host, port=port, log_level="info")

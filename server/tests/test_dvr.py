@@ -1,0 +1,502 @@
+"""Comprehensive unit & integration test suite for the modular Twitch DVR package and FastAPI admin UI."""
+
+from collections import deque, namedtuple
+import gzip
+import io
+import json
+import os
+import shutil
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+from fastapi.testclient import TestClient
+from PIL import Image
+import pytest
+
+from twitch_dvr.capture import _pump_streamlink_output
+from twitch_dvr.chat import compress_jsonl_to_gz, parse_twitch_irc_line
+from twitch_dvr.config import ConfigStore, load_config, save_config
+from twitch_dvr.db import DVRDatabase
+from twitch_dvr.media import merge_chapters_lists
+from twitch_dvr.mirrors import (
+    check_youtube_video_status,
+    upload_to_buzzheavier,
+    upload_to_gofile,
+    upload_to_mirrors,
+)
+from twitch_dvr.notify import DiscordNotifier
+from twitch_dvr.thumbnail import (
+    _score_frame_quality,
+    extract_best_frame,
+    generate_preview_thumbnail,
+    generate_pro_thumbnail,
+    get_video_duration,
+    pick_thumbnail_timestamps,
+)
+from twitch_dvr.twitch_api import TwitchHelixClient
+from twitch_dvr.utils import (
+    MAX_THUMBNAIL_BYTES,
+    StreamMediaClock,
+    build_playlist_lines,
+    build_youtube_description,
+    build_youtube_title,
+    check_disk_space,
+    escape_vtt_text,
+    sanitize_youtube_text,
+    unescape_irc_tag,
+)
+from twitch_dvr.web.app import create_app
+from twitch_dvr.worker import _handle_copyright_check, _handle_remux, classify_youtube_error
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.events = []
+
+    def notify_error(self, category, streamer, natural_message, error_detail=None, cooldown_seconds=1800):
+        self.events.append((category, streamer, natural_message, error_detail))
+        return True
+
+
+class FakeResp:
+    def __init__(self, obj):
+        self.obj = obj
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return json.dumps(self.obj).encode("utf-8")
+
+
+def _make_ts(out_path, duration, size="640x360"):
+    subprocess.run(
+        [
+            "/usr/bin/ffmpeg", "-y",
+            "-f", "lavfi", "-i", f"testsrc=duration={duration}:size={size}:rate=25",
+            "-f", "lavfi", "-i", f"sine=frequency=440:duration={duration}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2",
+            "-f", "mpegts",
+            out_path,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+
+
+def _make_test_env(tmp_path):
+    root_dir = tmp_path / "replay"
+    bg_dir = tmp_path / "backgrounds"
+    root_dir.mkdir()
+    bg_dir.mkdir()
+    Image.new("RGB", (1280, 720), (40, 40, 60)).save(bg_dir / "zawa.jpg", format="JPEG")
+    Image.new("RGB", (1280, 720), (255, 255, 255)).save(bg_dir / "mao.jpg", format="JPEG")
+
+    cfg = {
+        "root_dir": str(root_dir),
+        "backgrounds_dir": str(bg_dir),
+        "streamlink_path": "/usr/local/bin/streamlink",
+        "ffmpeg_path": "/usr/bin/ffmpeg",
+        "ffprobe_path": "/usr/bin/ffprobe",
+        "curl_path": "/usr/bin/curl",
+        "yt_dlp_path": "/usr/local/bin/yt-dlp",
+        "youtube_uploader_path": "/usr/local/bin/youtubeuploader",
+        "yt_secrets_path": str(tmp_path / "client_secret.json"),
+        "yt_token_path": str(tmp_path / "request.token"),
+        "general_playlist_id": "PL_GEN",
+        "extra_description_playlists": ["https://youtube.com/playlist?list=PL_EXTRA"],
+        "github_chat_repo": "SquircleUnderscore/twitch-chats",
+        "enable_vtt_captions": True,
+        "enable_copyright_mirror": True,
+        "copyright_check_delay_seconds": 60,
+        "copyright_check_max_attempts": 2,
+        "copyright_block_countries": ["FR"],
+        "min_free_disk_gb": 0,
+        "critical_free_disk_gb": 0,
+        "streamers": {
+            "Zawa_Prod": {"playlist_id": "PL_ZAWA", "base_image": "zawa.jpg", "text_color": "yellow"},
+            "maobigschlong": {
+                "playlist_id": "PL_MAO",
+                "base_image": "mao.jpg",
+                "text_color": "#FF4DA6",
+                "bg_darken": 0.0,
+            },
+        },
+    }
+    cfg_path = tmp_path / "config.json"
+    save_config(cfg, str(cfg_path))
+    env_path = tmp_path / ".env"
+    env_path.write_text("", encoding="utf-8")
+    return str(cfg_path), str(env_path), str(root_dir)
+
+
+def test_sqlite_db_migration_and_quota(tmp_path):
+    legacy_q = tmp_path / "queue"
+    legacy_failed = legacy_q / "failed"
+    legacy_failed.mkdir(parents=True)
+    (legacy_q / "job_legacy_1.json").write_text(
+        json.dumps({"streamer": "Zawa_Prod", "raw_title": "Old", "state": "pending_upload", "opt_file": "/tmp/x.mp4"}),
+        encoding="utf-8",
+    )
+    (legacy_failed / "job_legacy_2.json").write_text(
+        json.dumps({"streamer": "Zawa_Prod", "raw_title": "OldFail", "failed_reason": "boom"}),
+        encoding="utf-8",
+    )
+
+    db = DVRDatabase(str(tmp_path))
+    imported = db.migrate_legacy_queue()
+    assert imported == 2
+    assert (legacy_q / "migrated" / "job_legacy_1.json").exists()
+
+    counts = db.get_job_counts()
+    assert counts["active"] == 1
+    assert counts["failed"] == 1
+
+    # Quota tracking & heartbeat & live status
+    db.record_quota_usage(1600, "video_upload", streamer="Zawa_Prod", job_id="j1")
+    db.record_quota_usage(400, "caption_upload", streamer="Zawa_Prod", job_id="j1")
+    q = db.get_today_quota_summary()
+    assert q["used_units"] == 2000
+    assert q["uploads_today"] == 1
+    assert q["remaining_units"] == 8000
+
+    db.upsert_live_status("Zawa_Prod", is_live=True, title="Hello", phase="recording", recording_bytes=123456)
+    st = db.get_all_live_statuses()
+    assert st["Zawa_Prod"]["is_live"] is True
+    assert st["Zawa_Prod"]["recording_bytes"] == 123456
+
+    db.update_heartbeat("dvr", pid=1234, mode="Twitch Helix API")
+    hb = db.get_heartbeat("dvr")
+    assert hb["alive"] is True and hb["pid"] == 1234
+
+
+def test_config_store_hot_reload(tmp_path):
+    cfg_path, _, _ = _make_test_env(tmp_path)
+    store = ConfigStore(cfg_path)
+    assert "Zawa_Prod" in store.get()["streamers"]
+    assert store.reload_if_changed() is False
+
+    # External write with bumped mtime
+    time.sleep(0.02)
+    cfg = load_config(cfg_path)
+    cfg["streamers"]["NewStreamer"] = {"playlist_id": "PL_NEW", "base_image": "zawa.jpg", "text_color": "#0ACEFF"}
+    save_config(cfg, cfg_path)
+    os.utime(cfg_path, (time.time() + 2, time.time() + 2))
+
+    assert store.reload_if_changed() is True
+    assert "NewStreamer" in store.get()["streamers"]
+
+
+def test_irc_vtt_gzip_and_media_clock(tmp_path):
+    assert unescape_irc_tag(r"\\s") == r"\s"
+    assert unescape_irc_tag(r"a\:b\sc") == "a;b c"
+    assert escape_vtt_text("a < b & c > d --> e\nf") == "a &lt; b &amp; c &gt; d --&gt; e f"
+
+    body = "😀 Kappa"
+    line = f"@badges=subscriber/12;color=#FF0000;display-name=Test\\sUser;emotes=25:2-6;id=abc :u!u@tmi PRIVMSG #c :{body}"
+    user, msg, obj = parse_twitch_irc_line(line, 12.345)
+    assert user == "Test User" and obj["message"]["emotes"] == [{"emoticon_id": "25", "start": 3, "end": 8}]
+
+    action_line = "@display-name=Bot;emotes=25:6-10;id=a1 :b!b@tmi PRIVMSG #c :\x01ACTION waves Kappa\x01"
+    _, msg2, obj2 = parse_twitch_irc_line(action_line, 5.0)
+    assert msg2 == "waves Kappa" and obj2["message"]["emotes"] == [{"emoticon_id": "25", "start": 6, "end": 11}]
+
+    jsonl = str(tmp_path / "c.tmp.jsonl")
+    gz_path = str(tmp_path / "c.json.gz")
+    with open(jsonl, "w", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    assert compress_jsonl_to_gz("Zawa_Prod", jsonl, gz_path) is True
+    with gzip.open(gz_path, "rt", encoding="utf-8") as gz:
+        assert len(json.load(gz)["comments"]) == 1
+
+    clock = StreamMediaClock()
+    clock.start()
+    time.sleep(0.08)
+    clock.pause()
+    frozen = clock.elapsed()
+    time.sleep(0.10)
+    assert abs(clock.elapsed() - frozen) < 0.001
+    clock.resume()
+    assert clock.ad_breaks == 1 and clock.total_paused >= 0.08
+
+    c2 = StreamMediaClock()
+    c2.start()
+    fake_log = io.StringIO(
+        "[stream.hls][info] Filtering out segments and pausing stream output\n"
+        "[stream.hls][info] Resuming stream output\n"
+    )
+    _pump_streamlink_output(fake_log, "Zawa_Prod", deque(maxlen=10), media_clock=c2)
+    assert c2.ad_breaks == 1 and not c2.is_paused()
+
+
+def test_youtube_metadata_and_thumbnails(tmp_path):
+    cfg_path, _, _ = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+
+    title = build_youtube_title("A" * 150 + " <3", "Zawa_Prod", "19-12-2026")
+    assert len(title) <= 100 and title.endswith(" | Zawa_Prod (19-12-2026)") and "<" not in title
+
+    desc = build_youtube_description(
+        cfg, "Stream <Live>", "Zawa_Prod", "19-12-2026",
+        ["00:00 A", "01:00 B", "02:00 C"], "chats-2026-12/x.json.gz",
+    )
+    assert "<" not in desc and "[TwChat:chats-2026-12/x.json.gz]" in desc
+    assert len(build_playlist_lines(cfg)) == 4
+
+    # White background thumbnail + chat peak selection + preview bytes
+    vid = str(tmp_path / "sample.mp4")
+    subprocess.run(
+        [
+            "/usr/bin/ffmpeg", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=640x360:d=5:r=15",
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=15",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            vid,
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+    )
+    best_img = str(tmp_path / "best.jpg")
+    assert extract_best_frame(vid, 2.0, 0.0, 10.5, best_img, "/usr/bin/ffmpeg") is True
+    assert _score_frame_quality(best_img)[0] is True
+
+    out_mao = str(tmp_path / "mao_thumb.jpg")
+    mao = cfg["streamers"]["maobigschlong"]
+    assert generate_pro_thumbnail(
+        "TEST ROSE", "maobigschlong", "19-12-2026",
+        mao["base_image_path"], vid, out_mao, mao["text_color"],
+        bg_darken=mao["bg_darken"],
+    ) is True
+    assert os.path.getsize(out_mao) < MAX_THUMBNAIL_BYTES
+    with Image.open(out_mao) as im:
+        assert im.size == (1280, 720)
+        assert im.getpixel((5, 715))[0] > 235
+
+    preview = generate_preview_thumbnail("TEST", "maobigschlong", mao["base_image_path"], "#FF4DA6", 0.0)
+    assert len(preview) > 5000
+
+    # Chat peaks
+    gz = str(tmp_path / "peaks.json.gz")
+    comments = [{"content_offset_seconds": 896.0 + i * 0.5} for i in range(10)]
+    comments += [{"content_offset_seconds": 1546.0 + i * 0.5} for i in range(12)]
+    comments += [{"content_offset_seconds": 2896.0 + i * 0.5} for i in range(8)]
+    with gzip.open(gz, "wt", encoding="utf-8") as f:
+        json.dump({"channel": "Zawa_Prod", "comments": comments}, f)
+    picked = pick_thumbnail_timestamps(3600.0, gz)
+    assert 890.0 <= picked[0][0] <= 900.0
+    assert 1540.0 <= picked[1][0] <= 1550.0
+    assert 2890.0 <= picked[2][0] <= 2900.0
+
+
+def test_concat_and_incompatible_split(tmp_path):
+    cfg_path, _, root_dir = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+    db = DVRDatabase(root_dir)
+    notifier = FakeNotifier()
+
+    seg1 = str(tmp_path / "s1.ts")
+    seg2 = str(tmp_path / "s2.ts")
+    _make_ts(seg1, 3, "640x360")
+    _make_ts(seg2, 2, "640x360")
+    dur1 = get_video_duration(seg1, cfg["ffprobe_path"])
+
+    opt = str(tmp_path / "merged.mp4")
+    job = {
+        "streamer": "Zawa_Prod",
+        "raw_title": "Concat",
+        "date_str": "19-12-2026",
+        "raw_file": seg1,
+        "opt_file": opt,
+        "chat_file": "",
+        "chat_gz_file": "",
+        "thumb_file": str(tmp_path / "m.jpg"),
+        "chapters_list": [],
+        "segments": [
+            {"raw_file": seg1, "chat_file": "", "chat_gz_file": "", "chapters_list": ["00:00 A"], "duration": dur1},
+            {"raw_file": seg2, "chat_file": "", "chat_gz_file": "", "chapters_list": ["00:00 A"], "duration": 2.0},
+        ],
+        "state": "pending_remux",
+    }
+    db.enqueue(job)
+    _handle_remux(job, cfg, db, notifier)
+    assert db.get_job(job["job_id"])["state"] == "pending_upload"
+    assert os.path.exists(opt) and not os.path.exists(seg1) and not os.path.exists(seg2)
+
+    assert merge_chapters_lists([(["00:00 Intro", "00:30 A"], 0.0), (["00:00 A", "01:00 B"], 120.0)]) == [
+        "00:00 Intro", "00:30 A", "03:00 B"
+    ]
+
+    # Incompatible resolution -> split into 2 jobs
+    inc1 = str(tmp_path / "inc1.ts")
+    inc2 = str(tmp_path / "inc2.ts")
+    _make_ts(inc1, 2, "640x360")
+    _make_ts(inc2, 2, "320x240")
+    job2 = {
+        "streamer": "Zawa_Prod",
+        "raw_title": "Inc",
+        "date_str": "19-12-2026",
+        "raw_file": inc1,
+        "opt_file": str(tmp_path / "inc.mp4"),
+        "segments": [
+            {"raw_file": inc1, "chat_file": "", "chat_gz_file": "", "chapters_list": [], "duration": 2.0},
+            {"raw_file": inc2, "chat_file": "", "chat_gz_file": "", "chapters_list": [], "duration": 2.0},
+        ],
+        "state": "pending_remux",
+    }
+    db.enqueue(job2)
+    _handle_remux(job2, cfg, db, notifier)
+    assert db.get_job(job2["job_id"]) is None
+    assert any(e[0] == "concat_split_fallback" for e in notifier.events)
+
+
+def test_copyright_mirrors_and_helix(tmp_path, monkeypatch):
+    cfg_path, _, root_dir = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+    db = DVRDatabase(root_dir)
+    notifier = FakeNotifier()
+
+    assert classify_youtube_error("Error 429: Quota exceeded") == "quota_exceeded"
+    assert classify_youtube_error('oauth2: "invalid_grant"') == "invalid_grant"
+    assert classify_youtube_error("The thumbnail can't be set") == "thumbnail_only"
+
+    # Mock YouTube copyright blocked -> Buzzheavier + Gofile
+    v_path = tmp_path / "blocked.mp4"
+    v_path.write_bytes(b"mp4bytes")
+    j = {
+        "streamer": "Zawa_Prod",
+        "raw_title": "Music Stream",
+        "date_str": "19-12-2026",
+        "opt_file": str(v_path),
+        "yt_video_id": "yt123",
+        "state": "pending_copyright_check",
+    }
+    db.enqueue(j)
+
+    monkeypatch.setattr("twitch_dvr.worker.check_youtube_video_status", lambda *a, **k: ("blocked", "Bloque dans FR"))
+    monkeypatch.setattr(
+        "twitch_dvr.worker.upload_to_mirrors",
+        lambda *a, **k: {"buzzheavier": "https://buzzheavier.com/bh1", "gofile": "https://gofile.io/d/gf1", "errors": {}},
+    )
+    _handle_copyright_check(j, cfg, db, notifier)
+    saved = db.get_job(j["job_id"])
+    assert saved["state"] == "done"
+    assert saved["buzzheavier_url"] == "https://buzzheavier.com/bh1"
+    assert saved["gofile_url"] == "https://gofile.io/d/gf1"
+    assert not v_path.exists()
+    assert notifier.events[0][0] == "yt_copyright_mirrored"
+
+    # Helix client token refresh on 401
+    calls = []
+    def fake_urlopen(req, timeout=12):
+        calls.append(req.full_url)
+        if "oauth2/token" in req.full_url:
+            return FakeResp({"access_token": "tok_ok", "expires_in": 3600})
+        return FakeResp({"data": [{"id": "1", "user_login": "zawa_prod", "title": "Hi", "game_name": "GTA"}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    helix = TwitchHelixClient("cid", "csec")
+    st = helix.fetch_streams(["Zawa_Prod"])
+    assert st["Zawa_Prod"]["is_live"] is True and st["Zawa_Prod"]["game_name"] == "GTA"
+
+    # Buzzheavier & Gofile curl parsers
+    def fake_run(cmd, capture_output=True, text=True, timeout=None):
+        if "w.buzzheavier.com" in cmd[-1]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"data": {"id": "abc"}}), stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"status": "ok", "data": {"downloadPage": "https://gofile.io/d/xyz"}}), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    dummy = tmp_path / "a #1.mp4"
+    dummy.write_bytes(b"123")
+    assert upload_to_buzzheavier(str(dummy)) == ("https://buzzheavier.com/abc", None)
+    assert upload_to_gofile(str(dummy)) == ("https://gofile.io/d/xyz", None)
+    res = upload_to_mirrors(str(dummy), cfg, "Zawa_Prod", "T", "vid")
+    assert res["buzzheavier"] == "https://buzzheavier.com/abc" and res["gofile"] == "https://gofile.io/d/xyz"
+
+
+def test_fastapi_admin_panel_endpoints(tmp_path, monkeypatch):
+    cfg_path, env_path, root_dir = _make_test_env(tmp_path)
+    monkeypatch.delenv("WEB_ADMIN_PASSWORD", raising=False)
+
+    # Create an orphan .mp4 inside Zawa_Prod
+    zawa_dir = tmp_path / "replay" / "Zawa_Prod"
+    zawa_dir.mkdir(parents=True)
+    orphan = zawa_dir / "old_stream.mp4"
+    orphan.write_bytes(b"0" * 1024)
+
+    app = create_app(config_path=cfg_path, env_path=env_path)
+    client = TestClient(app)
+
+    assert client.get("/api/health").status_code == 200
+    assert "Twitch DVR" in client.get("/").text
+
+    ov = client.get("/api/overview").json()
+    assert len(ov["streamers"]) == 2
+    assert "quota" in ov and "disk" in ov
+
+    # Streamers CRUD + background upload + preview thumbnail
+    r = client.post("/api/streamers", json={
+        "name": "Test_Channel",
+        "playlist_id": "PL_TEST",
+        "text_color": "#0ACEFF",
+        "bg_darken": 0.0,
+        "create_white_bg": True,
+    })
+    assert r.status_code == 200
+    assert client.put("/api/streamers/Test_Channel", json={"enabled": False}).status_code == 200
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (640, 360), (20, 120, 220)).save(img_buf, format="PNG")
+    up = client.post(
+        "/api/streamers/Test_Channel/background",
+        files={"file": ("bg.png", img_buf.getvalue(), "image/png")},
+    )
+    assert up.status_code == 200
+
+    prev = client.post("/api/streamers/Test_Channel/preview-thumbnail", json={"title": "HELLO"})
+    assert prev.status_code == 200 and prev.headers["content-type"] == "image/jpeg"
+    assert len(prev.content) > 4000
+
+    # Rattrapage: orphans scan + enqueue local + enqueue twitch VOD
+    orphans = client.get("/api/rattrapage/orphans").json()["orphans"]
+    assert len(orphans) == 1 and orphans[0]["filename"] == "old_stream.mp4"
+
+    enq = client.post("/api/rattrapage/enqueue-local", json={
+        "streamer": "Zawa_Prod",
+        "file_path": str(orphan),
+        "title": "Rattrapage Local",
+    })
+    assert enq.status_code == 200
+    job_id = enq.json()["job_id"]
+    assert enq.json()["job"]["state"] == "pending_upload"
+
+    # Now orphan list should be empty because job is active
+    assert len(client.get("/api/rattrapage/orphans").json()["orphans"]) == 0
+
+    # Retry + Force mirror + Delete
+    assert client.post(f"/api/jobs/{job_id}/retry").status_code == 200
+    assert client.post(f"/api/jobs/{job_id}/mirror").status_code == 200
+    assert client.delete(f"/api/jobs/{job_id}").status_code == 200
+
+    # Twitch VOD URL rattrapage
+    vod_enq = client.post("/api/rattrapage/twitch-vod", json={
+        "streamer": "Zawa_Prod",
+        "vod_url": "https://www.twitch.tv/videos/123456789",
+    })
+    assert vod_enq.status_code == 200
+    assert vod_enq.json()["job"]["state"] == "pending_download"
+
+    # Logs endpoint
+    assert client.get("/api/logs").status_code == 200
+
+    # Optional Basic Auth protection
+    monkeypatch.setenv("WEB_ADMIN_PASSWORD", "secret123")
+    assert client.get("/api/overview").status_code == 401
+    assert client.get("/api/overview", auth=("admin", "wrong")).status_code == 401
+    assert client.get("/api/overview", auth=("admin", "secret123")).status_code == 200

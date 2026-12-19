@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="fr" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Twitch DVR — Panel Admin</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/core@1.0.0-beta20/dist/css/tabler.min.css" />
+  <style>
+    body { background-color: #0f172a; }
+    .card { background-color: #182235; border-color: #263248; }
+    .navbar { background-color: #111a2e; border-bottom: 1px solid #263248; }
+    .log-box {
+      background: #0b1120;
+      color: #cbd5e1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      max-height: 520px;
+      overflow-y: auto;
+      padding: 12px;
+      border-radius: 6px;
+      border: 1px solid #263248;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .log-error { color: #f87171; }
+    .log-warn { color: #fbbf24; }
+    .color-dot {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 1px solid rgba(255,255,255,0.35);
+      vertical-align: middle;
+    }
+    .bg-thumb {
+      width: 100%;
+      height: 120px;
+      object-fit: cover;
+      border-radius: 6px;
+      background: #0b1120;
+    }
+    .toast-area {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 1090;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="navbar navbar-expand-md d-print-none">
+      <div class="container-xl">
+        <span class="navbar-brand fw-bold text-white">Twitch DVR <span class="badge bg-purple-lt ms-2">Admin</span></span>
+        <ul class="nav nav-pills ms-auto" id="mainTabs">
+          <li class="nav-item"><a class="nav-link active" href="#" data-tab="overview">Tableau de bord</a></li>
+          <li class="nav-item"><a class="nav-link" href="#" data-tab="jobs">File &amp; Historique</a></li>
+          <li class="nav-item"><a class="nav-link" href="#" data-tab="streamers">Streamers</a></li>
+          <li class="nav-item"><a class="nav-link" href="#" data-tab="rattrapage">Rattrapage</a></li>
+          <li class="nav-item"><a class="nav-link" href="#" data-tab="logs">Logs</a></li>
+        </ul>
+      </div>
+    </header>
+
+    <div class="page-wrapper">
+      <div class="page-body">
+        <div class="container-xl">
+
+          <!-- TAB: OVERVIEW -->
+          <section id="tab-overview">
+            <div class="row row-deck row-cards mb-3">
+              <div class="col-sm-6 col-lg-3">
+                <div class="card">
+                  <div class="card-body">
+                    <div class="subheader">Service DVR</div>
+                    <div class="h2 my-1" id="kpi-dvr-status">...</div>
+                    <div class="text-secondary small" id="kpi-dvr-mode">—</div>
+                  </div>
+                </div>
+              </div>
+              <div class="col-sm-6 col-lg-3">
+                <div class="card">
+                  <div class="card-body">
+                    <div class="subheader">Lives / File d'attente</div>
+                    <div class="h2 my-1" id="kpi-live-queue">...</div>
+                    <div class="text-secondary small" id="kpi-queue-detail">—</div>
+                  </div>
+                </div>
+              </div>
+              <div class="col-sm-6 col-lg-3">
+                <div class="card">
+                  <div class="card-body">
+                    <div class="subheader">Espace disque</div>
+                    <div class="h2 my-1" id="kpi-disk">...</div>
+                    <div class="progress progress-sm mt-2">
+                      <div class="progress-bar" id="kpi-disk-bar" style="width: 0%"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="col-sm-6 col-lg-3">
+                <div class="card">
+                  <div class="card-body">
+                    <div class="subheader">Quota YouTube (jour)</div>
+                    <div class="h2 my-1" id="kpi-quota">...</div>
+                    <div class="progress progress-sm mt-2">
+                      <div class="progress-bar bg-azure" id="kpi-quota-bar" style="width: 0%"></div>
+                    </div>
+                    <div class="text-secondary small mt-1" id="kpi-quota-reset">—</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">Statut des streamers en direct</h3>
+                <div class="card-actions">
+                  <span class="text-secondary small" id="last-refresh">—</span>
+                </div>
+              </div>
+              <div class="table-responsive">
+                <table class="table table-vcenter card-table">
+                  <thead>
+                    <tr>
+                      <th>Streamer</th>
+                      <th>Statut</th>
+                      <th>Titre / Jeu</th>
+                      <th>Enregistrement</th>
+                      <th>Pubs compensées</th>
+                    </tr>
+                  </thead>
+                  <tbody id="overview-streamers-body">
+                    <tr><td colspan="5" class="text-secondary">Chargement...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB: JOBS & HISTORY -->
+          <section id="tab-jobs" class="d-none">
+            <div class="card mb-3">
+              <div class="card-header d-flex flex-wrap gap-2 justify-content-between align-items-center">
+                <h3 class="card-title mb-0">File d'attente &amp; Historique</h3>
+                <div class="d-flex gap-2">
+                  <select id="jobs-filter-state" class="form-select form-select-sm" style="width:auto">
+                    <option value="">Tous</option>
+                    <option value="active">Actifs (file)</option>
+                    <option value="failed">Échecs</option>
+                    <option value="done">Terminés</option>
+                  </select>
+                  <input id="jobs-filter-q" type="text" class="form-control form-control-sm" placeholder="Rechercher titre / streamer..." style="width:220px" />
+                  <button class="btn btn-sm btn-primary" onclick="loadJobs()">Actualiser</button>
+                </div>
+              </div>
+              <div class="table-responsive">
+                <table class="table table-vcenter card-table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Streamer</th>
+                      <th>Titre</th>
+                      <th>État</th>
+                      <th>Liens</th>
+                      <th class="text-end">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="jobs-body">
+                    <tr><td colspan="6" class="text-secondary">Chargement...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB: STREAMERS -->
+          <section id="tab-streamers" class="d-none">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+              <h3 class="mb-0">Streamers configurés <span class="text-secondary small fw-normal">(rechargement à chaud sous 5 s)</span></h3>
+              <button class="btn btn-primary" onclick="openAddStreamerModal()">+ Ajouter un streamer</button>
+            </div>
+            <div class="row row-cards" id="streamers-grid"></div>
+          </section>
+
+          <!-- TAB: RATTRAPAGE -->
+          <section id="tab-rattrapage" class="d-none">
+            <div class="row row-cards">
+              <div class="col-lg-5">
+                <div class="card">
+                  <div class="card-header"><h3 class="card-title">Importer une VOD Twitch par URL</h3></div>
+                  <div class="card-body">
+                    <div class="mb-2">
+                      <label class="form-label">Streamer</label>
+                      <select id="rat-vod-streamer" class="form-select"></select>
+                    </div>
+                    <div class="mb-2">
+                      <label class="form-label">URL VOD Twitch</label>
+                      <input id="rat-vod-url" type="url" class="form-control" placeholder="https://www.twitch.tv/videos/..." />
+                    </div>
+                    <div class="mb-2">
+                      <label class="form-label">Titre (optionnel — détecté auto via yt-dlp)</label>
+                      <input id="rat-vod-title" type="text" class="form-control" placeholder="Laisser vide pour le titre Twitch" />
+                    </div>
+                    <div class="mb-3">
+                      <label class="form-label">Date (JJ-MM-AAAA, optionnel)</label>
+                      <input id="rat-vod-date" type="text" class="form-control" placeholder="ex. 19-12-2026" />
+                    </div>
+                    <button class="btn btn-primary w-100" onclick="submitTwitchVod()">Lancer le téléchargement &amp; upload</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="col-lg-7">
+                <div class="card">
+                  <div class="card-header">
+                    <h3 class="card-title">Fichiers locaux orphelins (.mp4 / .ts)</h3>
+                    <div class="card-actions">
+                      <button class="btn btn-sm btn-outline-primary" onclick="loadOrphans()">Scanner</button>
+                    </div>
+                  </div>
+                  <div class="table-responsive">
+                    <table class="table table-vcenter card-table">
+                      <thead>
+                        <tr>
+                          <th>Streamer</th>
+                          <th>Fichier</th>
+                          <th>Taille</th>
+                          <th class="text-end">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody id="orphans-body">
+                        <tr><td colspan="4" class="text-secondary">Aucun scan effectué.</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB: LOGS -->
+          <section id="tab-logs" class="d-none">
+            <div class="card mb-3">
+              <div class="card-header">
+                <h3 class="card-title">recorder.log</h3>
+                <div class="card-actions d-flex gap-2">
+                  <select id="logs-level" class="form-select form-select-sm" style="width:auto" onchange="loadLogs()">
+                    <option value="">Tous niveaux</option>
+                    <option value="INFO">INFO</option>
+                    <option value="WARNING">WARNING</option>
+                    <option value="ERROR">ERROR</option>
+                  </select>
+                  <button class="btn btn-sm btn-primary" onclick="loadLogs()">Actualiser</button>
+                </div>
+              </div>
+              <div class="card-body">
+                <div id="recorder-log-box" class="log-box">Chargement...</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><h3 class="card-title">mirror_links.log (Buzzheavier / Gofile)</h3></div>
+              <div class="card-body">
+                <div id="mirror-log-box" class="log-box" style="max-height:240px">Aucun lien miroir pour le moment.</div>
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD / EDIT STREAMER -->
+  <div class="modal modal-blur fade" id="streamerModal" tabindex="-1">
+    <div class="modal-dialog">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="streamerModalTitle">Streamer</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="sm-mode" value="create" />
+          <div class="mb-2">
+            <label class="form-label">Login Twitch</label>
+            <input type="text" id="sm-name" class="form-control" placeholder="ex. Zawa_Prod" />
+          </div>
+          <div class="mb-2">
+            <label class="form-label">ID Playlist YouTube</label>
+            <input type="text" id="sm-playlist" class="form-control" placeholder="PL..." />
+          </div>
+          <div class="row mb-2">
+            <div class="col-6">
+              <label class="form-label">Couleur du texte</label>
+              <div class="input-group">
+                <input type="color" id="sm-color-picker" class="form-control form-control-color" value="#ffffff" />
+                <input type="text" id="sm-color" class="form-control" value="#ffffff" />
+              </div>
+            </div>
+            <div class="col-6">
+              <label class="form-label">Assombrissement fond (0 = blanc, 0.5 = normal)</label>
+              <input type="number" id="sm-darken" class="form-control" step="0.1" min="0" max="1" value="0.5" />
+            </div>
+          </div>
+          <div class="mb-2 form-check">
+            <input type="checkbox" id="sm-enabled" class="form-check-input" checked />
+            <label class="form-check-label" for="sm-enabled">Actif (surveillé par le DVR)</label>
+          </div>
+          <div class="mb-2 form-check" id="sm-white-wrap">
+            <input type="checkbox" id="sm-white-bg" class="form-check-input" />
+            <label class="form-check-label" for="sm-white-bg">Créer un fond blanc par défaut</label>
+          </div>
+          <div class="mb-2" id="sm-upload-wrap">
+            <label class="form-label">Nouvelle image de fond (optionnel, JPG/PNG/WebP)</label>
+            <input type="file" id="sm-bg-file" class="form-control" accept="image/*" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-link link-secondary" data-bs-dismiss="modal">Annuler</button>
+          <button type="button" class="btn btn-primary" onclick="saveStreamerModal()">Enregistrer</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: THUMBNAIL PREVIEW -->
+  <div class="modal modal-blur fade" id="previewModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="previewModalTitle">Aperçu miniature</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body">
+          <div class="input-group mb-3">
+            <input type="text" id="preview-title-input" class="form-control" value="LIVE DU SOIR REACT + JEU VIDEO" />
+            <button class="btn btn-primary" onclick="refreshPreviewImage()">Régénérer</button>
+          </div>
+          <div class="text-center">
+            <img id="preview-img" class="img-fluid rounded border" alt="Aperçu miniature" />
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-area" id="toast-area"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@tabler/core@1.0.0-beta20/dist/js/tabler.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

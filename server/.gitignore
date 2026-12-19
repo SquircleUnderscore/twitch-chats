@@ -1,6 +1,11 @@
 .env
+.venv/
 config.json
 __pycache__/
+.pytest_cache/
 *.pyc
 *.token
+*.db
+*.db-shm
+*.db-wal
 client_secret*.json
