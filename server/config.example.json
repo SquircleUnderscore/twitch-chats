@@ -4,9 +4,14 @@
   "streamlink_path": "/usr/local/bin/streamlink",
   "ffmpeg_path": "/usr/bin/ffmpeg",
   "ffprobe_path": "/usr/bin/ffprobe",
+  "curl_path": "/usr/bin/curl",
   "youtube_uploader_path": "/usr/local/bin/youtubeuploader",
   "yt_secrets_path": "",
   "yt_token_path": "",
+  "enable_copyright_mirror": true,
+  "copyright_check_delay_seconds": 900,
+  "copyright_check_max_attempts": 4,
+  "copyright_block_countries": ["FR"],
   "general_playlist_id": "PLZ9GAjmmch538fjAwNP41lIPD90Ks5aty",
   "extra_description_playlists": [
     "https://youtube.com/playlist?list=PLQ9Ylp8BcUiI&si=YSV1rYxUQ6iat7A2"

@@ -2231,17 +2231,17 @@ def _handle_upload(job, cfg, queue, notifier):
         upload_result = subprocess.CompletedProcess(cmd_upload, returncode=1, stdout="", stderr=str(e))
 
     if upload_result.returncode == 0:
-        logging.info(f"[{streamer}] Upload reussi. Nettoyage...")
-        _safe_remove(opt_file)
-        _safe_remove(thumb_file)
-        _safe_remove(chat_file)
+        yt_video_id = _extract_yt_video_id(meta_json_path)
         _safe_remove(meta_json_path)
-        if chat_gh_ref:
-            _safe_remove(chat_gz_file)
-        queue.remove(job)
+        logging.info(f"[{streamer}] Upload reussi (id={yt_video_id or 'inconnu'}).")
+        _finalize_uploaded_job(
+            job, cfg, queue, notifier, yt_video_id, chat_gh_ref,
+            opt_file, thumb_file, chat_file, chat_gz_file,
+        )
         return
 
     stderr_text = upload_result.stderr or upload_result.stdout or ""
+    yt_video_id = _extract_yt_video_id(meta_json_path)
     err_kind = classify_youtube_error(stderr_text, meta_json_path)
     _safe_remove(meta_json_path)
     err_tail = stderr_text[-600:]
@@ -2252,16 +2252,14 @@ def _handle_upload(job, cfg, queue, notifier):
             "yt_thumbnail_rejected",
             streamer,
             "La VOD est bien passée sur YouTube, par contre YouTube a refusé la miniature. "
-            "J'ai nettoyé la vidéo locale pour éviter un doublon ; tu pourras mettre la miniature à la main si besoin.",
+            "Pas de ré-upload (pour éviter un doublon) ; tu pourras mettre la miniature à la main si besoin.",
             error_detail=err_tail,
             cooldown_seconds=0,
         )
-        _safe_remove(opt_file)
-        _safe_remove(thumb_file)
-        _safe_remove(chat_file)
-        if chat_gh_ref:
-            _safe_remove(chat_gz_file)
-        queue.remove(job)
+        _finalize_uploaded_job(
+            job, cfg, queue, notifier, yt_video_id, chat_gh_ref,
+            opt_file, thumb_file, chat_file, chat_gz_file,
+        )
         return
 
     if err_kind == "invalid_grant":
@@ -2330,6 +2328,382 @@ def _handle_upload(job, cfg, queue, notifier):
         queue.save(job)
 
 
+# ---------------------------------------------------------------------------
+# YouTube Copyright Check & Anonymous Mirrors (Buzzheavier + Gofile)
+# ---------------------------------------------------------------------------
+
+def _extract_yt_video_id(meta_json_path):
+    if not meta_json_path or not os.path.exists(meta_json_path):
+        return None
+    try:
+        with open(meta_json_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        if isinstance(meta, dict):
+            vid = meta.get("id")
+            if isinstance(vid, str) and vid.strip():
+                return vid.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _is_token_expired(expiry_str):
+    if not expiry_str:
+        return True
+    try:
+        dt = datetime.fromisoformat(str(expiry_str).replace("Z", "+00:00"))
+        now = datetime.now(tz=dt.tzinfo) if dt.tzinfo is not None else datetime.now()
+        return (dt - now).total_seconds() < 60
+    except Exception:
+        return True
+
+
+def _load_youtube_access_token(secrets_path, token_path, force_refresh=False):
+    """Load YouTube OAuth access_token; refresh in memory only without modifying request.token."""
+    if not os.path.exists(token_path):
+        raise FileNotFoundError(f"Token OAuth introuvable : {token_path}")
+    with open(token_path, "r", encoding="utf-8") as f:
+        tok_data = json.load(f)
+
+    access_token = tok_data.get("access_token")
+    if not force_refresh and access_token and not _is_token_expired(tok_data.get("expiry")):
+        return access_token
+
+    refresh_token = tok_data.get("refresh_token")
+    if not refresh_token:
+        raise ValueError("refresh_token absent dans request.token")
+    if not os.path.exists(secrets_path):
+        raise FileNotFoundError(f"client_secret introuvable : {secrets_path}")
+
+    with open(secrets_path, "r", encoding="utf-8") as f:
+        sec_raw = json.load(f)
+    sec = sec_raw.get("installed") or sec_raw.get("web") or sec_raw
+    client_id = sec.get("client_id")
+    client_secret = sec.get("client_secret")
+    token_uri = sec.get("token_uri") or "https://oauth2.googleapis.com/token"
+    if not client_id or not client_secret:
+        raise ValueError("client_id/client_secret manquants dans client_secret.json")
+
+    form = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        token_uri,
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        refreshed = json.loads(resp.read().decode("utf-8"))
+    new_token = refreshed.get("access_token")
+    if not new_token:
+        raise ValueError("Reponse OAuth Google sans access_token")
+    return new_token
+
+
+def check_youtube_video_status(video_id, secrets_path, token_path, block_countries=("FR",)):
+    """Check YouTube copyright/region block status via videos.list (1 quota unit).
+
+    Returns (state, reason) where state in {"ok", "blocked", "processing", "unknown"}.
+    """
+    if not video_id:
+        return "unknown", "video_id manquant"
+
+    url = (
+        "https://www.googleapis.com/youtube/v3/videos"
+        f"?part=status,contentDetails&id={urllib.parse.quote(video_id)}"
+    )
+    block_set = {c.upper() for c in (block_countries or ())}
+
+    payload = None
+    for attempt in range(2):
+        try:
+            access_token = _load_youtube_access_token(secrets_path, token_path, force_refresh=(attempt == 1))
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                continue
+            return "unknown", f"HTTP {e.code}"
+        except Exception as e:
+            return "unknown", str(e)
+
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not items:
+        return "unknown", "video introuvable dans la reponse API"
+
+    item = items[0]
+    status = item.get("status") or {}
+    content = item.get("contentDetails") or {}
+    upload_status = (status.get("uploadStatus") or "").lower()
+
+    if upload_status == "rejected":
+        reason = status.get("rejectionReason") or "rejected"
+        return "blocked", f"uploadStatus=rejected ({reason})"
+
+    rr = content.get("regionRestriction") or {}
+    blocked = [c.upper() for c in (rr.get("blocked") or [])]
+    allowed = [c.upper() for c in (rr.get("allowed") or [])]
+
+    if blocked:
+        matched = sorted(set(blocked) & block_set)
+        if matched:
+            return "blocked", f"Bloque dans {', '.join(matched)} ({len(blocked)} pays)"
+        if len(blocked) >= 100:
+            return "blocked", f"Blocage quasi mondial ({len(blocked)} pays)"
+
+    if allowed:
+        if block_set and not (set(allowed) & block_set):
+            return "blocked", f"Non autorise en {', '.join(sorted(block_set))} (allowed={len(allowed)} pays)"
+
+    if upload_status == "uploaded":
+        return "processing", "uploadStatus=uploaded"
+    if upload_status == "processed":
+        return "ok", "processed"
+    return "unknown", f"uploadStatus={upload_status or 'inconnu'}"
+
+
+def upload_to_buzzheavier(file_path, curl_path="/usr/bin/curl"):
+    """Stream-upload a file anonymously to Buzzheavier via curl PUT."""
+    if not file_path or not os.path.exists(file_path):
+        return None, "Fichier introuvable"
+
+    raw_name = os.path.basename(file_path)
+    clean_name = re.sub(r"[#?&]", "_", raw_name)[:200] or "vod.mp4"
+    encoded_name = urllib.parse.quote(clean_name)
+    url = f"https://w.buzzheavier.com/{encoded_name}"
+
+    cmd = [
+        curl_path,
+        "-sS",
+        "--fail-with-body",
+        "--connect-timeout", "30",
+        "--max-time", "7200",
+        "-T", file_path,
+        url,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=7300)
+    except Exception as e:
+        return None, str(e)
+
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()[:300]
+        return None, f"curl exit {res.returncode}: {detail}"
+
+    try:
+        data = json.loads(res.stdout or "{}")
+        inner = data.get("data") if isinstance(data.get("data"), dict) else data
+        file_id = inner.get("id")
+        if file_id:
+            return f"https://buzzheavier.com/{file_id}", None
+        return None, f"Reponse JSON sans id : {(res.stdout or '')[:200]}"
+    except Exception as e:
+        return None, f"Reponse JSON invalide ({e}) : {(res.stdout or '')[:200]}"
+
+
+def upload_to_gofile(file_path, curl_path="/usr/bin/curl"):
+    """Stream-upload a file anonymously to Gofile via curl multipart POST."""
+    if not file_path or not os.path.exists(file_path):
+        return None, "Fichier introuvable"
+
+    cmd = [
+        curl_path,
+        "-sS",
+        "--fail-with-body",
+        "--connect-timeout", "30",
+        "--max-time", "7200",
+        "-X", "POST",
+        "-F", f"file=@{file_path}",
+        "https://upload.gofile.io/uploadfile",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=7300)
+    except Exception as e:
+        return None, str(e)
+
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()[:300]
+        return None, f"curl exit {res.returncode}: {detail}"
+
+    try:
+        data = json.loads(res.stdout or "{}")
+        if data.get("status") == "ok" and isinstance(data.get("data"), dict):
+            dl_page = data["data"].get("downloadPage")
+            if dl_page:
+                return dl_page, None
+        return None, f"Reponse Gofile invalide : {(res.stdout or '')[:200]}"
+    except Exception as e:
+        return None, f"Reponse JSON invalide ({e}) : {(res.stdout or '')[:200]}"
+
+
+def upload_to_mirrors(file_path, cfg, streamer, raw_title, video_id, chat_gh_ref=None):
+    """Upload a copyright-blocked VOD to both Buzzheavier and Gofile, log links and append mirror_links.log."""
+    curl_path = cfg.get("curl_path", "/usr/bin/curl")
+    results = {"buzzheavier": None, "gofile": None, "errors": {}}
+
+    logging.info(f"[{streamer}] Upload miroir Buzzheavier en cours...")
+    bh_url, bh_err = upload_to_buzzheavier(file_path, curl_path=curl_path)
+    if bh_url:
+        results["buzzheavier"] = bh_url
+        logging.info(f"[{streamer}] Lien Buzzheavier : {bh_url}")
+    else:
+        results["errors"]["buzzheavier"] = bh_err or "erreur inconnue"
+        logging.error(f"[{streamer}] Echec upload Buzzheavier : {bh_err}")
+
+    logging.info(f"[{streamer}] Upload miroir Gofile en cours...")
+    gf_url, gf_err = upload_to_gofile(file_path, curl_path=curl_path)
+    if gf_url:
+        results["gofile"] = gf_url
+        logging.info(f"[{streamer}] Lien Gofile : {gf_url}")
+    else:
+        results["errors"]["gofile"] = gf_err or "erreur inconnue"
+        logging.error(f"[{streamer}] Echec upload Gofile : {gf_err}")
+
+    mirror_log_path = os.path.join(cfg["root_dir"], "mirror_links.log")
+    yt_url = f"https://youtu.be/{video_id}" if video_id else "N/A"
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line_parts = [
+        f"[{ts}]",
+        f"streamer={streamer}",
+        f"title={sanitize_youtube_text(raw_title, single_line=True)}",
+        f"youtube={yt_url}",
+        f"buzzheavier={bh_url or 'FAILED'}",
+        f"gofile={gf_url or 'FAILED'}",
+    ]
+    if chat_gh_ref:
+        line_parts.append(f"chat=[TwChat:{chat_gh_ref}]")
+    try:
+        with open(mirror_log_path, "a", encoding="utf-8") as mf:
+            mf.write(" | ".join(line_parts) + "\n")
+    except Exception as e:
+        logging.error(f"[{streamer}] Impossible d'ecrire dans {mirror_log_path} : {e}")
+
+    return results
+
+
+def _finalize_uploaded_job(job, cfg, queue, notifier, yt_video_id, chat_gh_ref,
+                           opt_file, thumb_file, chat_file, chat_gz_file):
+    streamer = job["streamer"]
+    _safe_remove(thumb_file)
+    _safe_remove(chat_file)
+    if chat_gh_ref:
+        _safe_remove(chat_gz_file)
+
+    enable_mirror = bool(cfg.get("enable_copyright_mirror", True))
+    if (
+        enable_mirror
+        and yt_video_id
+        and os.path.exists(opt_file)
+        and check_disk_space(cfg["root_dir"], cfg, notifier) != "critical"
+    ):
+        delay = max(60, int(cfg.get("copyright_check_delay_seconds", 900)))
+        job["state"] = "pending_copyright_check"
+        job["yt_video_id"] = yt_video_id
+        job["copyright_checks"] = 0
+        job["next_retry_at"] = time.time() + delay
+        queue.save(job)
+        logging.info(
+            f"[{streamer}] Verification copyright YouTube programmee dans {delay // 60} min "
+            f"(https://youtu.be/{yt_video_id})."
+        )
+        return
+
+    _safe_remove(opt_file)
+    queue.remove(job)
+
+
+def _handle_copyright_check(job, cfg, queue, notifier):
+    streamer = job["streamer"]
+    opt_file = job.get("opt_file", "")
+    video_id = job.get("yt_video_id", "")
+    raw_title = job.get("raw_title", "Live")
+    chat_gh_ref = job.get("chat_gh_ref")
+
+    if not opt_file or not os.path.exists(opt_file):
+        logging.info(f"[{streamer}] Fichier local deja absent pour check copyright ({video_id}), job retire.")
+        queue.remove(job)
+        return
+
+    block_countries = cfg.get("copyright_block_countries", ["FR"])
+    state, reason = check_youtube_video_status(
+        video_id,
+        cfg["yt_secrets_path"],
+        cfg["yt_token_path"],
+        block_countries=block_countries,
+    )
+    logging.info(f"[{streamer}] Check copyright YouTube ({video_id}) : {state} ({reason})")
+
+    if state == "ok":
+        _safe_remove(opt_file)
+        queue.remove(job)
+        return
+
+    if state == "blocked":
+        mirrors = upload_to_mirrors(opt_file, cfg, streamer, raw_title, video_id, chat_gh_ref=chat_gh_ref)
+        bh_url = mirrors["buzzheavier"]
+        gf_url = mirrors["gofile"]
+        links_lines = [
+            f"YouTube (bloqué) : https://youtu.be/{video_id}",
+            f"Buzzheavier : {bh_url or 'échec'}",
+            f"Gofile : {gf_url or 'échec'}",
+        ]
+        if chat_gh_ref:
+            links_lines.append(f"Chat : [TwChat:{chat_gh_ref}]")
+
+        if bh_url or gf_url:
+            msg = (
+                f"La VOD « {raw_title} » a été bloquée sur YouTube ({reason}). "
+                f"J'ai envoyé une copie miroir automatiquement pour ne pas la perdre :\n"
+                + "\n".join(links_lines)
+            )
+            detail = json.dumps(mirrors["errors"], ensure_ascii=False) if mirrors["errors"] else None
+            notifier.notify_error("yt_copyright_mirrored", streamer, msg, error_detail=detail, cooldown_seconds=0)
+            _safe_remove(opt_file)
+            queue.remove(job)
+        else:
+            msg = (
+                f"La VOD « {raw_title} » a été bloquée sur YouTube ({reason}), "
+                f"et les uploads miroirs Buzzheavier et Gofile ont tous les deux échoué. "
+                f"J'ai gardé la vidéo locale ({opt_file}) et déplacé le job dans queue/failed/."
+            )
+            notifier.notify_error(
+                "yt_copyright_mirror_failed",
+                streamer,
+                msg,
+                error_detail=json.dumps(mirrors["errors"], ensure_ascii=False),
+                cooldown_seconds=0,
+            )
+            queue.move_to_failed(job, "copyright blocked and both mirrors failed")
+        return
+
+    # processing or unknown
+    checks = job.get("copyright_checks", 0) + 1
+    job["copyright_checks"] = checks
+    max_checks = max(1, int(cfg.get("copyright_check_max_attempts", 4)))
+    if checks < max_checks and check_disk_space(cfg["root_dir"], cfg, notifier) != "critical":
+        delay = max(60, int(cfg.get("copyright_check_delay_seconds", 900)))
+        job["next_retry_at"] = time.time() + delay
+        queue.save(job)
+        return
+
+    logging.info(
+        f"[{streamer}] Fin de surveillance copyright ({checks}/{max_checks}, dernier etat={state}: {reason}). "
+        f"Nettoyage du fichier local."
+    )
+    _safe_remove(opt_file)
+    queue.remove(job)
+
+
 def upload_worker_loop(cfg, queue, shutdown_event, notifier):
     """Single sequential worker processing remux and upload jobs from the persistent queue."""
     logging.info("[UploadWorker] Demarre.")
@@ -2359,6 +2733,8 @@ def upload_worker_loop(cfg, queue, shutdown_event, notifier):
                 _handle_remux(ready_job, cfg, queue, notifier)
             elif state == "pending_upload":
                 _handle_upload(ready_job, cfg, queue, notifier)
+            elif state == "pending_copyright_check":
+                _handle_copyright_check(ready_job, cfg, queue, notifier)
             else:
                 queue.move_to_failed(ready_job, f"unknown state: {state}")
         except Exception as e:
