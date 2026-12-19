@@ -470,6 +470,15 @@ class LiveMonitor:
             return True
         return ev.wait(timeout=timeout)
 
+    def mark_offline(self, streamer):
+        """Force local state offline right after streamlink stops so we wait for a fresh GQL poll."""
+        with self._lock:
+            if streamer in self._status:
+                self._status[streamer]["is_live"] = False
+                self._status[streamer]["stream_id"] = None
+            if streamer in self._events:
+                self._events[streamer].clear()
+
     def _update_statuses(self, updates):
         with self._lock:
             for streamer, info in updates.items():
@@ -611,7 +620,8 @@ def _find_font(candidates, size):
 
 
 def generate_pro_thumbnail(title, streamer, date_str, base_bg, video_path, output_path, text_color,
-                           ffmpeg_path="/usr/bin/ffmpeg", ffprobe_path="/usr/bin/ffprobe"):
+                           ffmpeg_path="/usr/bin/ffmpeg", ffprobe_path="/usr/bin/ffprobe",
+                           bg_darken=0.5):
     """Generate a 1280x720 JPEG thumbnail strictly under 2 MB with safe cleanup and emoji handling."""
     if not base_bg or not os.path.exists(base_bg):
         logging.warning(f"[{streamer}] Image de fond introuvable : {base_bg}")
@@ -629,8 +639,10 @@ def generate_pro_thumbnail(title, streamer, date_str, base_bg, video_path, outpu
             bg = raw_bg.convert("RGB")
         bg = bg.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS)
         bg = bg.filter(ImageFilter.GaussianBlur(radius=17))
-        bg_dark = Image.new("RGB", bg.size, (0, 0, 0))
-        bg = Image.blend(bg, bg_dark, 0.5)
+        darken = float(bg_darken) if bg_darken is not None else 0.5
+        if darken > 0:
+            bg_dark = Image.new("RGB", bg.size, (0, 0, 0))
+            bg = Image.blend(bg, bg_dark, min(1.0, darken))
 
         dur = get_video_duration(video_path, ffprobe_path)
         if dur is not None and dur > 0:
@@ -1246,10 +1258,240 @@ def _safe_remove(path):
 # Upload / Post-processing Worker
 # ---------------------------------------------------------------------------
 
-def _handle_remux(job, cfg, queue, notifier):
+# ---------------------------------------------------------------------------
+# Concatenation & Merge Helpers
+# ---------------------------------------------------------------------------
+
+def probe_stream_signature(video_path, ffprobe_path):
+    """Return a hashable (video_sig, audio_sig) tuple to verify ffmpeg -c copy concat compatibility."""
+    cmd = [
+        ffprobe_path,
+        "-v", "error",
+        "-show_entries", "stream=codec_type,codec_name,width,height,pix_fmt,sample_rate,channels",
+        "-of", "json",
+        video_path,
+    ]
+    try:
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        if result.returncode != 0:
+            return None
+        data = json.loads(result.stdout or "{}")
+        streams = data.get("streams") or []
+        video_sig = None
+        audio_sig = None
+        for st in streams:
+            ctype = st.get("codec_type")
+            if ctype == "video" and video_sig is None:
+                video_sig = (
+                    st.get("codec_name"),
+                    st.get("width"),
+                    st.get("height"),
+                    st.get("pix_fmt"),
+                )
+            elif ctype == "audio" and audio_sig is None:
+                audio_sig = (
+                    st.get("codec_name"),
+                    str(st.get("sample_rate")),
+                    st.get("channels"),
+                )
+        if video_sig is None:
+            return None
+        return (video_sig, audio_sig)
+    except Exception:
+        return None
+
+
+def parse_vtt_timestamp(ts_str):
+    """Parse HH:MM:SS.mmm or MM:SS.mmm into float seconds."""
+    ts_str = (ts_str or "").strip().replace(",", ".")
+    parts = ts_str.split(":")
+    if len(parts) == 3:
+        h, m, s = parts
+        return int(h) * 3600 + int(m) * 60 + float(s)
+    if len(parts) == 2:
+        m, s = parts
+        return int(m) * 60 + float(s)
+    raise ValueError(f"Invalid VTT timestamp: {ts_str}")
+
+
+def merge_vtt_files(segment_specs, output_vtt_path):
+    """Merge [(vtt_path, offset_sec), ...] into a single WebVTT file with shifted timestamps."""
+    tmp_path = output_vtt_path + ".tmp"
+    cue_count = 0
+    ts_pattern = re.compile(r"^(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})(.*)$")
+
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as out:
+            out.write("WEBVTT\n\n")
+            for vtt_path, offset_sec in segment_specs:
+                if not vtt_path or not os.path.exists(vtt_path):
+                    continue
+                with open(vtt_path, "r", encoding="utf-8") as inp:
+                    raw_content = inp.read().replace("\r\n", "\n").replace("\r", "\n")
+                blocks = re.split(r"\n{2,}", raw_content.strip())
+                for block in blocks:
+                    lines = block.split("\n")
+                    if not lines:
+                        continue
+                    first = lines[0].strip()
+                    if first.startswith("WEBVTT") or first.startswith("NOTE"):
+                        continue
+                    ts_idx = 0
+                    m = ts_pattern.match(lines[0].strip())
+                    if not m and len(lines) > 1:
+                        m = ts_pattern.match(lines[1].strip())
+                        ts_idx = 1
+                    if not m:
+                        continue
+                    try:
+                        t_start = parse_vtt_timestamp(m.group(1)) + float(offset_sec)
+                        t_end = parse_vtt_timestamp(m.group(2)) + float(offset_sec)
+                    except ValueError:
+                        continue
+                    cue_text = "\n".join(lines[ts_idx + 1:]).strip()
+                    if not cue_text or t_end <= t_start:
+                        continue
+                    settings = m.group(3) or ""
+                    out.write(f"{format_vtt_time(t_start)} --> {format_vtt_time(t_end)}{settings}\n{cue_text}\n\n")
+                    cue_count += 1
+
+        if cue_count > 0:
+            os.replace(tmp_path, output_vtt_path)
+            return True
+        _safe_remove(tmp_path)
+        return False
+    except Exception:
+        _safe_remove(tmp_path)
+        raise
+
+
+def merge_chat_gz_files(streamer, segment_specs, output_gz_path):
+    """Stream-merge [(gz_path, offset_sec), ...] into a single {"channel":...,"comments":[...]} gzip."""
+    tmp_gz = output_gz_path + ".tmp"
+    count = 0
+    prefix = json.dumps({"channel": streamer}, ensure_ascii=False, separators=(",", ":"))[:-1] + ',"comments":['
+
+    try:
+        with gzip.open(tmp_gz, "wt", encoding="utf-8") as out:
+            out.write(prefix)
+            first = True
+            for gz_path, offset_sec in segment_specs:
+                if not gz_path or not os.path.exists(gz_path):
+                    continue
+                try:
+                    with gzip.open(gz_path, "rt", encoding="utf-8") as inp:
+                        data = json.load(inp)
+                except Exception as e:
+                    logging.warning(f"[{streamer}] Archive chat ignoree lors de la fusion ({gz_path}) : {e}")
+                    continue
+                comments = data.get("comments") if isinstance(data, dict) else None
+                if not isinstance(comments, list):
+                    continue
+                for comment in comments:
+                    if not isinstance(comment, dict):
+                        continue
+                    updated = dict(comment)
+                    base_ts = float(updated.get("content_offset_seconds", 0.0) or 0.0)
+                    updated["content_offset_seconds"] = round(base_ts + float(offset_sec), 2)
+                    if not first:
+                        out.write(",")
+                    else:
+                        first = False
+                    out.write(json.dumps(updated, ensure_ascii=False, separators=(",", ":")))
+                    count += 1
+            out.write("]}")
+
+        if count > 0:
+            os.replace(tmp_gz, output_gz_path)
+            return True
+        _safe_remove(tmp_gz)
+        return False
+    except Exception:
+        _safe_remove(tmp_gz)
+        raise
+
+
+def parse_chapter_line(line):
+    """Parse 'MM:SS Title' or 'HH:MM:SS Title' into (seconds, title) or None."""
+    m = re.match(r"^\s*(\d+):(\d{2})(?::(\d{2}))?\s+(.+?)\s*$", line or "")
+    if not m:
+        return None
+    if m.group(3) is not None:
+        secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    else:
+        secs = int(m.group(1)) * 60 + int(m.group(2))
+    return secs, m.group(4).strip()
+
+
+def merge_chapters_lists(segment_specs):
+    """Merge [(chapters_list, offset_sec), ...], shifting timestamps and dropping duplicate consecutive titles."""
+    merged = []
+    last_title = None
+    last_sec = -10.0
+
+    for chapters, offset_sec in segment_specs:
+        if not chapters:
+            continue
+        for entry in chapters:
+            parsed = parse_chapter_line(entry)
+            if not parsed:
+                continue
+            rel_sec, title = parsed
+            abs_sec = max(0.0, rel_sec + float(offset_sec))
+            clean_title = sanitize_youtube_text(title, single_line=True)
+            if not clean_title:
+                continue
+            if last_title is not None and clean_title.lower() == last_title.lower():
+                continue
+            if merged and (abs_sec - last_sec) < 10.0:
+                continue
+            merged.append(f"{format_chapter_time(abs_sec)} {clean_title}")
+            last_title = clean_title
+            last_sec = abs_sec
+
+    return merged
+
+
+def _split_job_into_parts(job, valid_segments, queue, notifier, reason_msg, error_detail):
+    """Fallback: enqueue each segment as its own standalone job (_part1, _part2, ...)."""
     streamer = job["streamer"]
-    raw_file = job.get("raw_file", "")
-    opt_file = job.get("opt_file", "")
+    base_opt = job.get("opt_file", "")
+    opt_root, opt_ext = os.path.splitext(base_opt)
+    if not opt_ext:
+        opt_ext = ".mp4"
+    parent_job_id = job.get("job_id", uuid.uuid4().hex[:6])
+
+    for idx, seg in enumerate(valid_segments, start=1):
+        part_base = f"{opt_root}_part{idx}"
+        part_job = {
+            "job_id": f"{parent_job_id}_p{idx}",
+            "streamer": streamer,
+            "raw_title": f"{job.get('raw_title', 'Live')} (Partie {idx})",
+            "date_str": job.get("date_str", datetime.now().strftime("%d-%m-%Y")),
+            "raw_file": seg["raw_file"],
+            "opt_file": f"{part_base}{opt_ext}",
+            "chat_file": seg.get("chat_file", ""),
+            "chat_gz_file": seg.get("chat_gz_file", ""),
+            "thumb_file": f"{part_base}.jpg",
+            "chapters_list": list(seg.get("chapters_list") or []),
+            "segments": [],
+            "state": "pending_remux",
+        }
+        queue.enqueue(part_job)
+
+    queue.remove(job)
+    logging.warning(f"[{streamer}] Job decoupe en {len(valid_segments)} parties separees.")
+    notifier.notify_error(
+        "concat_split_fallback",
+        streamer,
+        f"{reason_msg} J'ai donc découpé automatiquement le stream en {len(valid_segments)} VOD séparées pour ne rien perdre.",
+        error_detail=error_detail,
+        cooldown_seconds=0,
+    )
+
+
+def _handle_remux_single(job, raw_file, opt_file, cfg, queue, notifier):
+    streamer = job["streamer"]
 
     if os.path.exists(opt_file) and os.path.getsize(opt_file) > 0 and not os.path.exists(raw_file):
         job["state"] = "pending_upload"
@@ -1282,6 +1524,7 @@ def _handle_remux(job, cfg, queue, notifier):
 
     if result.returncode == 0 and os.path.exists(opt_file) and os.path.getsize(opt_file) > 0:
         _safe_remove(raw_file)
+        job["segments"] = []
         job["state"] = "pending_upload"
         job["next_retry_at"] = 0.0
         queue.save(job)
@@ -1308,6 +1551,161 @@ def _handle_remux(job, cfg, queue, notifier):
             streamer,
             f"La conversion FFmpeg en .mp4 a planté (essai {job['remux_attempts']}/{MAX_REMUX_ATTEMPTS}). "
             f"Je réessaie automatiquement dans 2 minutes, rien n'est supprimé.",
+            error_detail=err_tail,
+            cooldown_seconds=600,
+        )
+        job["next_retry_at"] = time.time() + REMUX_RETRY_DELAY_SECONDS
+        queue.save(job)
+
+
+def _handle_remux(job, cfg, queue, notifier):
+    streamer = job["streamer"]
+    opt_file = job.get("opt_file", "")
+    segments = job.get("segments") or []
+
+    # Already remuxed (e.g. crash recovery before state save)
+    if not segments:
+        _handle_remux_single(job, job.get("raw_file", ""), opt_file, cfg, queue, notifier)
+        return
+
+    valid_segments = [
+        seg for seg in segments
+        if seg.get("raw_file") and os.path.exists(seg["raw_file"]) and os.path.getsize(seg["raw_file"]) > 0
+    ]
+    if not valid_segments:
+        if os.path.exists(opt_file) and os.path.getsize(opt_file) > 0:
+            job["segments"] = []
+            job["state"] = "pending_upload"
+            job["next_retry_at"] = 0.0
+            queue.save(job)
+            return
+        msg = "Aucun segment vidéo (.ts) valide n'a été trouvé avant la conversion FFmpeg. Le job est déplacé dans queue/failed/."
+        logging.error(f"[{streamer}] {msg}")
+        notifier.notify_error("remux_missing", streamer, msg, error_detail=str(segments), cooldown_seconds=0)
+        queue.move_to_failed(job, "no valid segment files")
+        return
+
+    # Single valid segment: standard fast remux and carry over its metadata paths
+    if len(valid_segments) == 1:
+        seg = valid_segments[0]
+        job["raw_file"] = seg["raw_file"]
+        job["chat_file"] = seg.get("chat_file", "")
+        job["chat_gz_file"] = seg.get("chat_gz_file", "")
+        job["chapters_list"] = list(seg.get("chapters_list") or job.get("chapters_list") or [])
+        _handle_remux_single(job, seg["raw_file"], opt_file, cfg, queue, notifier)
+        return
+
+    # Multi-segment concatenation
+    ffprobe_path = cfg["ffprobe_path"]
+    durations = []
+    signatures = []
+    for seg in valid_segments:
+        dur = get_video_duration(seg["raw_file"], ffprobe_path)
+        if dur is None or dur <= 0:
+            dur = float(seg.get("duration") or 0.0)
+        durations.append(dur)
+        signatures.append(probe_stream_signature(seg["raw_file"], ffprobe_path))
+
+    first_sig = signatures[0]
+    if first_sig is None or any(sig != first_sig for sig in signatures[1:]):
+        detail = "; ".join(f"{os.path.basename(s['raw_file'])}={sig}" for s, sig in zip(valid_segments, signatures))
+        _split_job_into_parts(
+            job,
+            valid_segments,
+            queue,
+            notifier,
+            "Les segments enregistrés après la coupure n'ont pas les mêmes paramètres vidéo/audio (ex. changement de résolution ou de codec).",
+            detail,
+        )
+        return
+
+    concat_list_path = f"{opt_file}.concat.txt"
+    logging.info(f"[{streamer}] Concatenation FFmpeg de {len(valid_segments)} segments en cours...")
+    try:
+        with open(concat_list_path, "w", encoding="utf-8") as cf:
+            for seg in valid_segments:
+                escaped = os.path.abspath(seg["raw_file"]).replace("'", "'\\''")
+                cf.write(f"file '{escaped}'\n")
+
+        cmd_concat = [
+            cfg["ffmpeg_path"],
+            "-y",
+            "-fflags", "+genpts",
+            "-err_detect", "ignore_err",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", concat_list_path,
+            "-c", "copy",
+            "-movflags", "+faststart",
+            opt_file,
+        ]
+        try:
+            result = subprocess.run(cmd_concat, capture_output=True, text=True, timeout=3600)
+        except Exception as e:
+            result = subprocess.CompletedProcess(cmd_concat, returncode=1, stdout="", stderr=str(e))
+    finally:
+        _safe_remove(concat_list_path)
+
+    if result.returncode == 0 and os.path.exists(opt_file) and os.path.getsize(opt_file) > 0:
+        offsets = []
+        acc = 0.0
+        for d in durations:
+            offsets.append(acc)
+            acc += max(0.0, d)
+
+        final_vtt = job.get("chat_file", "")
+        if final_vtt:
+            vtt_specs = [(seg.get("chat_file", ""), off) for seg, off in zip(valid_segments, offsets)]
+            has_vtt = merge_vtt_files(vtt_specs, final_vtt)
+            job["chat_file"] = final_vtt if has_vtt else ""
+
+        final_gz = job.get("chat_gz_file", "")
+        if final_gz:
+            gz_specs = [(seg.get("chat_gz_file", ""), off) for seg, off in zip(valid_segments, offsets)]
+            has_gz = merge_chat_gz_files(streamer, gz_specs, final_gz)
+            job["chat_gz_file"] = final_gz if has_gz else ""
+
+        ch_specs = [(seg.get("chapters_list") or [], off) for seg, off in zip(valid_segments, offsets)]
+        job["chapters_list"] = merge_chapters_lists(ch_specs)
+
+        # Clean up temporary segment files (never delete merged final outputs)
+        keep_paths = {p for p in (opt_file, job.get("chat_file", ""), job.get("chat_gz_file", "")) if p}
+        for seg in valid_segments:
+            for key in ("raw_file", "chat_file", "chat_gz_file"):
+                p = seg.get(key, "")
+                if p and p not in keep_paths:
+                    _safe_remove(p)
+
+        job["segments"] = []
+        job["raw_file"] = ""
+        job["state"] = "pending_upload"
+        job["next_retry_at"] = 0.0
+        queue.save(job)
+        logging.info(
+            f"[{streamer}] Concatenation reussie ({len(valid_segments)} segments -> {os.path.basename(opt_file)})."
+        )
+        return
+
+    job["remux_attempts"] = job.get("remux_attempts", 0) + 1
+    err_tail = (result.stderr or "")[-600:]
+    logging.error(
+        f"[{streamer}] Erreur concat FFmpeg (essai {job['remux_attempts']}/{MAX_REMUX_ATTEMPTS}) : {err_tail}"
+    )
+    if job["remux_attempts"] >= MAX_REMUX_ATTEMPTS:
+        _split_job_into_parts(
+            job,
+            valid_segments,
+            queue,
+            notifier,
+            f"La concaténation FFmpeg des segments a échoué {MAX_REMUX_ATTEMPTS} fois de suite.",
+            err_tail,
+        )
+    else:
+        notifier.notify_error(
+            "remux_retry",
+            streamer,
+            f"La concaténation FFmpeg a planté (essai {job['remux_attempts']}/{MAX_REMUX_ATTEMPTS}). "
+            f"Je réessaie dans 2 minutes ; si ça échoue encore, je découperai en parties séparées.",
             error_detail=err_tail,
             cooldown_seconds=600,
         )
@@ -1348,6 +1746,7 @@ def _handle_upload(job, cfg, queue, notifier):
                 text_color=scfg.get("text_color", "white"),
                 ffmpeg_path=cfg["ffmpeg_path"],
                 ffprobe_path=cfg["ffprobe_path"],
+                bg_darken=scfg.get("bg_darken", 0.5),
             )
             job["has_thumbnail"] = has_thumbnail
             queue.save(job)
@@ -1621,6 +2020,9 @@ def record_streamer_loop(streamer, cfg, live_monitor, queue, shutdown_event, not
     max_hls_duration = cfg.get("max_hls_duration", "11h")
     chapter_poll = int(cfg.get("chapter_poll_seconds", 120))
     enable_vtt = bool(cfg.get("enable_vtt_captions", True))
+    concat_grace_seconds = max(0, int(cfg.get("concat_grace_seconds", 600)))
+    max_concat_total_seconds = max(0, int(cfg.get("max_concat_total_seconds", 37800)))
+    ffprobe_path = cfg["ffprobe_path"]
 
     while not shutdown_event.is_set():
         try:
@@ -1631,120 +2033,183 @@ def record_streamer_loop(streamer, cfg, live_monitor, queue, shutdown_event, not
             if not status.get("is_live"):
                 continue
 
-            raw_title = status.get("title") or get_stream_title(streamer, shutdown_event) or "Live"
-            safe_title = sanitize_filename(raw_title)
+            session_title = status.get("title") or get_stream_title(streamer, shutdown_event) or "Live"
+            safe_title = sanitize_filename(session_title)
             date_str = datetime.now().strftime("%d-%m-%Y")
             file_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-            base_name = f"{safe_title}_{date_str}"
+            session_base = f"{safe_title}_{date_str}"
             counter = 1
-            original_base = base_name
+            original_base = session_base
             while (
-                os.path.exists(os.path.join(streamer_dir, f"{base_name}.mp4"))
-                or os.path.exists(os.path.join(streamer_dir, f"{base_name}.ts"))
+                os.path.exists(os.path.join(streamer_dir, f"{session_base}.mp4"))
+                or os.path.exists(os.path.join(streamer_dir, f"{session_base}.ts"))
+                or os.path.exists(os.path.join(streamer_dir, f"{session_base}_seg1.ts"))
             ):
-                base_name = f"{original_base}_part{counter}"
+                session_base = f"{original_base}_part{counter}"
                 counter += 1
 
-            raw_file = os.path.join(streamer_dir, f"{base_name}.ts")
-            opt_file = os.path.join(streamer_dir, f"{base_name}.mp4")
-            chat_file = os.path.join(streamer_dir, f"{base_name}_chat.vtt")
-            chat_gz_file = os.path.join(streamer_dir, f"{streamer}_{file_ts}.json.gz")
-            thumb_file = os.path.join(streamer_dir, f"{base_name}.jpg")
+            opt_file = os.path.join(streamer_dir, f"{session_base}.mp4")
+            final_chat_file = os.path.join(streamer_dir, f"{session_base}_chat.vtt")
+            final_chat_gz_file = os.path.join(streamer_dir, f"{streamer}_{file_ts}.json.gz")
+            thumb_file = os.path.join(streamer_dir, f"{session_base}.jpg")
 
-            logging.info(f"[{streamer}] Live detecte : {raw_title}")
+            segments = []
+            total_duration = 0.0
+            seg_index = 0
 
-            stop_aux_event = threading.Event()
-            chapters_list = []
+            while not shutdown_event.is_set():
+                seg_index += 1
+                cur_status = live_monitor.get_status(streamer)
+                seg_title = cur_status.get("title") or session_title
 
-            chat_thread = threading.Thread(
-                target=record_chat,
-                args=(streamer, chat_file, chat_gz_file, raw_file, stop_aux_event, enable_vtt),
-                daemon=True,
-            )
-            chapters_thread = threading.Thread(
-                target=track_chapters,
-                args=(streamer, raw_file, raw_title, chapters_list, stop_aux_event, chapter_poll),
-                daemon=True,
-            )
-            chat_thread.start()
-            chapters_thread.start()
+                seg_raw_file = os.path.join(streamer_dir, f"{session_base}_seg{seg_index}.ts")
+                seg_chat_file = os.path.join(streamer_dir, f"{session_base}_seg{seg_index}_chat.vtt")
+                seg_chat_gz_file = os.path.join(streamer_dir, f"{streamer}_{file_ts}_seg{seg_index}.json.gz")
 
-            cmd_record = [
-                cfg["streamlink_path"],
-                f"twitch.tv/{streamer}",
-                "1080p60,1080p,best",
-                "--twitch-disable-ads",
-                "--hls-duration", max_hls_duration,
-                "-o", raw_file,
-            ]
-            tail_buffer = deque(maxlen=30)
-            proc = subprocess.Popen(
-                cmd_record,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            pump_thread = threading.Thread(
-                target=_pump_streamlink_output,
-                args=(proc.stdout, streamer, tail_buffer),
-                daemon=True,
-            )
-            pump_thread.start()
+                if seg_index == 1:
+                    logging.info(f"[{streamer}] Live detecte : {seg_title}")
+                else:
+                    logging.info(
+                        f"[{streamer}] Reprise du live dans la fenetre de grace (segment {seg_index}) : {seg_title}"
+                    )
 
-            while proc.poll() is None:
-                if shutdown_event.is_set():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        logging.warning(f"[{streamer}] streamlink ne s'est pas arrete proprement, kill force.")
-                        proc.kill()
-                        proc.wait()
-                    break
-                time.sleep(1)
+                stop_aux_event = threading.Event()
+                chapters_list = []
 
-            rc = proc.wait()
-            pump_thread.join(timeout=5)
-
-            stop_aux_event.set()
-            chat_thread.join(timeout=15)
-            chapters_thread.join(timeout=10)
-
-            if rc != 0 and not shutdown_event.is_set():
-                tail_text = "\n".join(tail_buffer)
-                logging.warning(f"[{streamer}] streamlink s'est termine avec le code {rc} : {tail_text}")
-                notifier.notify_error(
-                    "streamlink_crash",
-                    streamer,
-                    f"streamlink s'est coupé avec un code d'erreur ({rc}) pendant l'enregistrement. "
-                    f"Si la vidéo dépasse le seuil minimum, elle part quand même en traitement et je continue de surveiller le live.",
-                    error_detail=tail_text or f"returncode={rc}",
-                    cooldown_seconds=900,
+                chat_thread = threading.Thread(
+                    target=record_chat,
+                    args=(streamer, seg_chat_file, seg_chat_gz_file, seg_raw_file, stop_aux_event, enable_vtt),
+                    daemon=True,
                 )
+                chapters_thread = threading.Thread(
+                    target=track_chapters,
+                    args=(streamer, seg_raw_file, seg_title, chapters_list, stop_aux_event, chapter_poll),
+                    daemon=True,
+                )
+                chat_thread.start()
+                chapters_thread.start()
 
-            if os.path.exists(raw_file) and os.path.getsize(raw_file) > min_bytes:
+                cmd_record = [
+                    cfg["streamlink_path"],
+                    f"twitch.tv/{streamer}",
+                    "1080p60,1080p,best",
+                    "--twitch-disable-ads",
+                    "--hls-duration", max_hls_duration,
+                    "-o", seg_raw_file,
+                ]
+                tail_buffer = deque(maxlen=30)
+                proc = subprocess.Popen(
+                    cmd_record,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                pump_thread = threading.Thread(
+                    target=_pump_streamlink_output,
+                    args=(proc.stdout, streamer, tail_buffer),
+                    daemon=True,
+                )
+                pump_thread.start()
+
+                while proc.poll() is None:
+                    if shutdown_event.is_set():
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            logging.warning(f"[{streamer}] streamlink ne s'est pas arrete proprement, kill force.")
+                            proc.kill()
+                            proc.wait()
+                        break
+                    time.sleep(1)
+
+                rc = proc.wait()
+                pump_thread.join(timeout=5)
+
+                stop_aux_event.set()
+                chat_thread.join(timeout=15)
+                chapters_thread.join(timeout=10)
+
+                # Clear cached live flag so grace-period wait requires a fresh GQL confirmation
+                live_monitor.mark_offline(streamer)
+
+                tail_text = "\n".join(tail_buffer)
+                is_normal_end = "no playable streams found" in tail_text.lower()
+                if rc != 0 and not shutdown_event.is_set() and not is_normal_end:
+                    logging.warning(f"[{streamer}] streamlink s'est termine avec le code {rc} : {tail_text}")
+                    notifier.notify_error(
+                        "streamlink_crash",
+                        streamer,
+                        f"streamlink s'est coupé avec un code d'erreur ({rc}) pendant l'enregistrement. "
+                        f"Si la vidéo dépasse le seuil minimum, j'attends {concat_grace_seconds // 60} min au cas où le live reprend pour recoller la suite.",
+                        error_detail=tail_text or f"returncode={rc}",
+                        cooldown_seconds=900,
+                    )
+
+                if os.path.exists(seg_raw_file) and os.path.getsize(seg_raw_file) > min_bytes:
+                    seg_dur = get_video_duration(seg_raw_file, ffprobe_path) or 0.0
+                    segments.append({
+                        "raw_file": seg_raw_file,
+                        "chat_file": seg_chat_file if (enable_vtt and os.path.exists(seg_chat_file)) else "",
+                        "chat_gz_file": seg_chat_gz_file if os.path.exists(seg_chat_gz_file) else "",
+                        "chapters_list": list(chapters_list),
+                        "duration": seg_dur,
+                    })
+                    total_duration += max(0.0, seg_dur)
+                else:
+                    _safe_remove(seg_raw_file)
+                    _safe_remove(seg_chat_file)
+                    _safe_remove(seg_chat_gz_file)
+
+                if (
+                    shutdown_event.is_set()
+                    or not segments
+                    or concat_grace_seconds <= 0
+                    or (max_concat_total_seconds > 0 and total_duration >= max_concat_total_seconds)
+                ):
+                    break
+
+                # Grace period: wait up to concat_grace_seconds for the streamer to come back online
+                logging.info(
+                    f"[{streamer}] Fin de segment ({len(segments)} seg, {int(total_duration)}s). "
+                    f"Attente de {concat_grace_seconds}s avant envoi pour concatener si reprise..."
+                )
+                deadline = time.monotonic() + concat_grace_seconds
+                reconnected = False
+                while not shutdown_event.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if live_monitor.wait_until_live(streamer, timeout=min(2.0, remaining)):
+                        if live_monitor.get_status(streamer).get("is_live"):
+                            reconnected = True
+                            break
+
+                if not reconnected:
+                    break
+
+            if segments:
                 job = {
                     "streamer": streamer,
-                    "raw_title": raw_title,
+                    "raw_title": session_title,
                     "date_str": date_str,
-                    "raw_file": raw_file,
+                    "raw_file": segments[0]["raw_file"],
                     "opt_file": opt_file,
-                    "chat_file": chat_file if (enable_vtt and os.path.exists(chat_file)) else "",
-                    "chat_gz_file": chat_gz_file if os.path.exists(chat_gz_file) else "",
+                    "chat_file": final_chat_file if enable_vtt else "",
+                    "chat_gz_file": final_chat_gz_file,
                     "thumb_file": thumb_file,
-                    "chapters_list": list(chapters_list),
+                    "chapters_list": list(segments[0]["chapters_list"]),
+                    "segments": segments,
                     "state": "pending_remux",
                 }
                 queue.enqueue(job)
-                logging.info(f"[{streamer}] Enregistrement ajoute a la file d'attente ({os.path.basename(raw_file)}).")
-            else:
-                _safe_remove(raw_file)
-                _safe_remove(chat_file)
-                _safe_remove(chat_gz_file)
+                logging.info(
+                    f"[{streamer}] Session ajoutee a la file d'attente "
+                    f"({len(segments)} segment(s) -> {os.path.basename(opt_file)})."
+                )
 
-            # Small cooldown before re-checking live state (do not miss quick restarts)
             if shutdown_event.wait(5):
                 break
         except Exception as e:

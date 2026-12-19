@@ -17,6 +17,8 @@
   "chapter_poll_seconds": 120,
   "max_hls_duration": "11h",
   "min_recording_bytes": 5242880,
+  "concat_grace_seconds": 600,
+  "max_concat_total_seconds": 37800,
   "streamers": {
     "Zawa_Prod": {
       "playlist_id": "PLZ9GAjmmch51bh_ERWgWd-m0wBbJxRp1W",
@@ -26,17 +28,17 @@
     "Cass_Andre": {
       "playlist_id": "PLZ9GAjmmch508c3bnFPWrZRVxqJwpIRYn",
       "base_image": "cass.jpg",
-      "text_color": "blue"
+      "text_color": "#0ACEFF"
     },
     "Wissam_Xelka": {
       "playlist_id": "PLZ9GAjmmch513hqGFkXmXR75dfZLrsW8t",
       "base_image": "wiwi.jpg",
-      "text_color": "green"
+      "text_color": "#28FF1E"
     },
     "Mouffette_": {
       "playlist_id": "PLZ9GAjmmch52-amPwOC_piY9at5SNd4VU",
       "base_image": "mouffette.jpg",
-      "text_color": "purple"
+      "text_color": "#DC0CFF"
     },
     "iliesomg": {
       "playlist_id": "PLZ9GAjmmch51_XH9eJWjzOSP_n5nspzn-",
@@ -52,6 +54,12 @@
       "playlist_id": "PLMbOB5cjYOBE",
       "base_image": "tobi.jpg",
       "text_color": "pink"
+    },
+    "maobigschlong": {
+      "playlist_id": "PLUcd0Q7bGvFI",
+      "base_image": "mao.jpg",
+      "text_color": "#FF4DA6",
+      "bg_darken": 0.0
     }
   }
 }
