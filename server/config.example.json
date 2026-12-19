@@ -1,0 +1,57 @@
+{
+  "root_dir": "",
+  "backgrounds_dir": "./img",
+  "streamlink_path": "/usr/local/bin/streamlink",
+  "ffmpeg_path": "/usr/bin/ffmpeg",
+  "ffprobe_path": "/usr/bin/ffprobe",
+  "youtube_uploader_path": "/usr/local/bin/youtubeuploader",
+  "yt_secrets_path": "",
+  "yt_token_path": "",
+  "general_playlist_id": "PLZ9GAjmmch538fjAwNP41lIPD90Ks5aty",
+  "extra_description_playlists": [
+    "https://youtube.com/playlist?list=PLQ9Ylp8BcUiI&si=YSV1rYxUQ6iat7A2"
+  ],
+  "github_chat_repo": "SquircleUnderscore/twitch-chats",
+  "enable_vtt_captions": true,
+  "poll_interval_seconds": 25,
+  "chapter_poll_seconds": 120,
+  "max_hls_duration": "11h",
+  "min_recording_bytes": 5242880,
+  "streamers": {
+    "Zawa_Prod": {
+      "playlist_id": "PLZ9GAjmmch51bh_ERWgWd-m0wBbJxRp1W",
+      "base_image": "zawa.jpg",
+      "text_color": "yellow"
+    },
+    "Cass_Andre": {
+      "playlist_id": "PLZ9GAjmmch508c3bnFPWrZRVxqJwpIRYn",
+      "base_image": "cass.jpg",
+      "text_color": "blue"
+    },
+    "Wissam_Xelka": {
+      "playlist_id": "PLZ9GAjmmch513hqGFkXmXR75dfZLrsW8t",
+      "base_image": "wiwi.jpg",
+      "text_color": "green"
+    },
+    "Mouffette_": {
+      "playlist_id": "PLZ9GAjmmch52-amPwOC_piY9at5SNd4VU",
+      "base_image": "mouffette.jpg",
+      "text_color": "purple"
+    },
+    "iliesomg": {
+      "playlist_id": "PLZ9GAjmmch51_XH9eJWjzOSP_n5nspzn-",
+      "base_image": "ilies.jpg",
+      "text_color": "red"
+    },
+    "raz404": {
+      "playlist_id": "PLZ9GAjmmch52kGwtLv7z3bavMBXTnUa6D",
+      "base_image": "raz.jpg",
+      "text_color": "white"
+    },
+    "tobi_lofi": {
+      "playlist_id": "PLMbOB5cjYOBE",
+      "base_image": "tobi.jpg",
+      "text_color": "pink"
+    }
+  }
+}
