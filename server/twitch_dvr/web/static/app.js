@@ -238,9 +238,7 @@ function stateBadge(job) {
   const state = typeof job === "string" ? job : job.state;
   const copyStatus = typeof job === "object" ? String(job.copyright_status || "") : "";
   if (state === "done" && copyStatus.startsWith("blocked")) {
-    const hasMirror = !!(job.buzzheavier_url || job.gofile_url);
-    return `<span class="badge bg-orange-lt" title="${esc(copyStatus)}">Bloqué copyright</span>` +
-      (hasMirror ? `<div class="text-secondary small mt-1">Miroirs actifs</div>` : "");
+    return `<span class="badge bg-orange-lt" title="${esc(copyStatus)}">Bloqué copyright</span>`;
   }
   const map = {
     pending_download: ["bg-secondary-lt", "Téléchargement"],
@@ -317,7 +315,7 @@ async function loadJobs() {
         <td><strong>${esc(j.streamer)}</strong></td>
         <td><div>${esc(j.raw_title)}</div>${progHtml}${errHtml}${retryNote}</td>
         <td>${stateBadge(j)}</td>
-        <td class="d-flex flex-wrap gap-1">${links.join("") || '<span class="text-secondary">—</span>'}</td>
+        <td><div class="d-flex flex-wrap gap-1">${links.join("") || '<span class="text-secondary">—</span>'}</div></td>
         <td class="text-end text-nowrap"><div class="btn-list justify-content-end">${actions.join("")}</div></td>
       </tr>`;
     }).join("");
@@ -573,10 +571,7 @@ async function submitTwitchVod() {
 
 async function loadSettings() {
   try {
-    const [s, stData] = await Promise.all([
-      api("/api/settings").then(r => r.json()),
-      api("/api/streamers").then(r => r.json()),
-    ]);
+    const s = await (await api("/api/settings")).json();
     document.getElementById("set-concat-grace").value = s.concat_grace_seconds;
     document.getElementById("set-max-concat").value = s.max_concat_total_seconds;
     document.getElementById("set-poll-interval").value = s.poll_interval_seconds;
@@ -589,37 +584,7 @@ async function loadSettings() {
     document.getElementById("set-copy-attempts").value = s.copyright_check_max_attempts;
     document.getElementById("set-enable-vtt").checked = !!s.enable_vtt_captions;
     document.getElementById("set-enable-mirror").checked = !!s.enable_copyright_mirror;
-
-    const tbody = document.getElementById("settings-streamers-body");
-    if (tbody) {
-      tbody.innerHTML = stData.streamers.map(st => `<tr>
-        <td><span class="color-dot me-2" style="background:${esc(st.text_color)}"></span><strong>${esc(st.name)}</strong></td>
-        <td class="text-center">
-          <input class="form-check-input" type="checkbox" ${st.include_in_general_playlist !== false ? "checked" : ""}
-            onchange="toggleStreamerVisibility('${esc(st.name)}', 'include_in_general_playlist', this.checked)" />
-        </td>
-        <td class="text-center">
-          <input class="form-check-input" type="checkbox" ${st.include_in_description !== false ? "checked" : ""}
-            onchange="toggleStreamerVisibility('${esc(st.name)}', 'include_in_description', this.checked)" />
-        </td>
-      </tr>`).join("") || `<tr><td colspan="3" class="text-secondary">Aucun streamer configuré.</td></tr>`;
-    }
   } catch (e) { showToast(e.message, "error"); }
-}
-
-async function toggleStreamerVisibility(name, field, checked) {
-  try {
-    await api(`/api/streamers/${encodeURIComponent(name)}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ [field]: !!checked }),
-    });
-    const label = field === "include_in_general_playlist" ? "playlist générale" : "descriptions";
-    showToast(`${name} : ${label} ${checked ? "activée" : "désactivée"}.`);
-  } catch (e) {
-    showToast(e.message, "error");
-    loadSettings();
-  }
 }
 
 async function saveSettings() {
