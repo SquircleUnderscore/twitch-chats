@@ -224,7 +224,7 @@ def _handle_download(job, cfg, db, notifier):
         _update_job_progress(db, job, 0, "Lecture infos VOD...", last_push, force=True)
         try:
             probe = subprocess.run(
-                [yt_dlp_path, "--print", "%(title)s", "--no-warnings", vod_url],
+                [yt_dlp_path, "--print", "%(title)s", "--no-warnings", "--", vod_url],
                 capture_output=True, text=True, timeout=60,
             )
             if probe.returncode == 0 and probe.stdout.strip():
@@ -256,6 +256,7 @@ def _handle_download(job, cfg, db, notifier):
         "-f", "bestvideo+bestaudio/best",
         "--merge-output-format", "mp4",
         "-o", opt_file,
+        "--",
         vod_url,
     ]
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")

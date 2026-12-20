@@ -52,6 +52,17 @@ function mirrorCountdown(mirroredAt: number | null, retentionDays: number): stri
   return `~${Math.max(1, Math.ceil(remSec / 3600))}h`
 }
 
+function safeHttpsUrl(raw?: string | null): string {
+  const val = String(raw || "").trim()
+  if (!val) return ""
+  try {
+    const parsed = new URL(val)
+    return parsed.protocol === "https:" ? parsed.href : ""
+  } catch {
+    return ""
+  }
+}
+
 function extractYear(vod: VodEntry): string {
   const ds = (vod.date_str || "").trim()
   if (ds.length >= 10 && /^\d{4}$/.test(ds.slice(-4))) return ds.slice(-4)
@@ -238,9 +249,9 @@ export default function App() {
           </button>
 
           <nav className="flex items-center gap-1">
-            {catalog?.general_playlist_url && (
+            {safeHttpsUrl(catalog?.general_playlist_url) && (
               <a
-                href={catalog.general_playlist_url}
+                href={safeHttpsUrl(catalog?.general_playlist_url)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
@@ -248,9 +259,9 @@ export default function App() {
                 Playlist
               </a>
             )}
-            {catalog?.chat_repo_url && (
+            {safeHttpsUrl(catalog?.chat_repo_url) && (
               <a
-                href={catalog.chat_repo_url}
+                href={safeHttpsUrl(catalog?.chat_repo_url)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
@@ -512,12 +523,16 @@ export default function App() {
         ) : (
           <div className="divide-y divide-border rounded-lg border border-border bg-card">
             {pageItems.map((vod) => {
-              const ytUrl = `https://youtu.be/${vod.yt_video_id}`
+              const ytUrl = `https://youtu.be/${encodeURIComponent(vod.yt_video_id)}`
+              const thumbUrl = safeHttpsUrl(vod.thumbnail_url)
+              const bhUrl = safeHttpsUrl(vod.buzzheavier_url)
+              const gfUrl = safeHttpsUrl(vod.gofile_url)
+              const chatUrl = safeHttpsUrl(vod.chat_gh_url)
               const dur = formatDuration(vod.duration_seconds)
-              const bhCd = vod.buzzheavier_url
+              const bhCd = bhUrl
                 ? mirrorCountdown(vod.mirrored_at, BUZZHEAVIER_RETENTION_DAYS)
                 : ""
-              const gfCd = vod.gofile_url
+              const gfCd = gfUrl
                 ? mirrorCountdown(vod.mirrored_at, GOFILE_RETENTION_DAYS)
                 : ""
               const isRequested = openRequestedIds.has(vod.yt_video_id)
@@ -534,13 +549,15 @@ export default function App() {
                       rel="noopener noreferrer"
                       className="relative aspect-video w-28 shrink-0 overflow-hidden rounded border border-border/60 bg-muted sm:w-32"
                     >
-                      <img
-                        src={vod.thumbnail_url}
-                        alt=""
-                        loading="lazy"
-                        decoding="async"
-                        className="h-full w-full object-cover"
-                      />
+                      {thumbUrl && (
+                        <img
+                          src={thumbUrl}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                          className="h-full w-full object-cover"
+                        />
+                      )}
                       {dur && (
                         <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1 py-0.5 text-[10px] font-medium leading-none tabular-nums text-zinc-100">
                           {dur}
@@ -586,9 +603,9 @@ export default function App() {
                       </Button>
                     )}
 
-                    {vod.is_blocked && vod.buzzheavier_url && (
+                    {vod.is_blocked && bhUrl && (
                       <Button variant="outline" size="sm" className="font-normal" asChild>
-                        <a href={vod.buzzheavier_url} target="_blank" rel="noopener noreferrer">
+                        <a href={bhUrl} target="_blank" rel="noopener noreferrer">
                           Buzzheavier
                           {bhCd && (
                             <span className="ml-0.5 tabular-nums text-muted-foreground">{bhCd}</span>
@@ -597,9 +614,9 @@ export default function App() {
                       </Button>
                     )}
 
-                    {vod.is_blocked && vod.gofile_url && (
+                    {vod.is_blocked && gfUrl && (
                       <Button variant="outline" size="sm" className="font-normal" asChild>
-                        <a href={vod.gofile_url} target="_blank" rel="noopener noreferrer">
+                        <a href={gfUrl} target="_blank" rel="noopener noreferrer">
                           Gofile
                           {gfCd && (
                             <span className="ml-0.5 tabular-nums text-muted-foreground">{gfCd}</span>
@@ -608,9 +625,9 @@ export default function App() {
                       </Button>
                     )}
 
-                    {vod.chat_gh_url && (
+                    {chatUrl && (
                       <Button variant="outline" size="sm" className="font-normal" asChild>
-                        <a href={vod.chat_gh_url} target="_blank" rel="noopener noreferrer">
+                        <a href={chatUrl} target="_blank" rel="noopener noreferrer">
                           Chat
                         </a>
                       </Button>

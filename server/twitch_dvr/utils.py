@@ -53,10 +53,23 @@ def remove_accents(input_str):
 
 
 def sanitize_filename(name):
-    clean = re.sub(r'[\\/*?:"<>|]', "", name or "")
+    clean = re.sub(r'[\\/*?:"<>|;,\x00-\x1f\x7f]', "", name or "")
     clean = clean.replace("\n", " ").replace("\r", "").strip()
     clean = re.sub(r"\s+", " ", clean)[:100]
     return clean or "Live"
+
+
+def sanitize_discord_text(text, max_len=300):
+    """Collapse control chars and neutralize Discord Markdown links/mentions/code fences."""
+    if not text:
+        return ""
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text))
+    s = s.replace("```", "'''")
+    s = s.replace("[", "(").replace("]", ")")
+    s = s.replace("<", "‹").replace(">", "›")
+    s = s.replace("@", "@\u200b")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:max_len]
 
 
 def sanitize_youtube_text(text, single_line=False):

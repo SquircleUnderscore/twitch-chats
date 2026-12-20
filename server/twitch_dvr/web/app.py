@@ -10,8 +10,8 @@ import time
 from typing import Optional
 import urllib.parse
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile, status
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -35,6 +35,10 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
 COLOR_RE = re.compile(r"^(#[0-9A-Fa-f]{3,6}|[a-zA-Z]{3,20})$")
 DURATION_RE = re.compile(r"^\d+[hms]$")
+TWITCH_VOD_URL_RE = re.compile(r"^https://(?:(?:www|m)\.)?twitch\.tv/videos/\d+(?:[/?#].*)?$", re.I)
+BUZZHEAVIER_URL_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)?buzzheavier\.com/\S+$", re.I)
+GOFILE_URL_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)?gofile\.io/\S+$", re.I)
+MAX_BG_UPLOAD_BYTES = 15 * 1024 * 1024
 
 _security = HTTPBasic(auto_error=False)
 
@@ -133,8 +137,33 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
             daemon=True,
         ).start()
 
-    app = FastAPI(title="Twitch DVR Admin", docs_url="/api/docs", redoc_url=None)
+    app = FastAPI(title="Twitch DVR Admin", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.middleware("http")
+    async def security_and_csrf_middleware(request: Request, call_next):
+        if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+            sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if sfs and sfs not in ("same-origin", "same-site", "none"):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Requête cross-origin bloquée"},
+                )
+            origin = (request.headers.get("origin") or "").strip()
+            if origin:
+                origin_netloc = urllib.parse.urlparse(origin).netloc.lower()
+                host = (request.headers.get("host") or "").strip().lower()
+                if not origin_netloc or origin_netloc != host:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Requête cross-origin bloquée"},
+                    )
+        response = await call_next(request)
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        return response
 
     def require_auth(credentials: Optional[HTTPBasicCredentials] = Depends(_security)):
         password = os.environ.get("WEB_ADMIN_PASSWORD", "").strip()
@@ -395,8 +424,18 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         if name not in c.get("streamers", {}):
             raise HTTPException(status_code=404, detail="Streamer introuvable")
 
-        raw = await file.read()
-        if not raw or len(raw) > 15 * 1024 * 1024:
+        chunks = []
+        total_read = 0
+        while True:
+            chunk = await file.read(65536)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > MAX_BG_UPLOAD_BYTES:
+                raise HTTPException(status_code=400, detail="Image vide ou trop lourde (max 15 Mo)")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if not raw:
             raise HTTPException(status_code=400, detail="Image vide ou trop lourde (max 15 Mo)")
 
         try:
@@ -406,8 +445,8 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 bg_filename = f"{name.lower()}.jpg"
                 dest = os.path.join(c["backgrounds_dir"], bg_filename)
                 rgb.save(dest, format="JPEG", quality=92, optimize=True)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Image invalide : {e}")
+        except Exception:
+            raise HTTPException(status_code=400, detail="Image invalide")
 
         def _mutate(cfg_dict):
             cfg_dict["streamers"][name]["base_image"] = bg_filename
@@ -518,8 +557,8 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         c = _get_cfg()
         if body.streamer not in c.get("streamers", {}):
             raise HTTPException(status_code=400, detail="Streamer inconnu dans config.json")
-        root_abs = os.path.abspath(c["root_dir"])
-        target_abs = os.path.abspath(body.file_path)
+        root_abs = os.path.realpath(c["root_dir"])
+        target_abs = os.path.realpath(body.file_path)
         if not target_abs.startswith(root_abs + os.sep):
             raise HTTPException(status_code=400, detail="Chemin hors du dossier replay interdit")
         if not os.path.exists(target_abs):
@@ -570,8 +609,11 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         if body.streamer not in c.get("streamers", {}):
             raise HTTPException(status_code=400, detail="Streamer inconnu dans config.json")
         vod_url = body.vod_url.strip()
-        if not (vod_url.startswith("https://") or vod_url.startswith("http://")):
-            raise HTTPException(status_code=400, detail="URL invalide")
+        if not TWITCH_VOD_URL_RE.match(vod_url):
+            raise HTTPException(
+                status_code=400,
+                detail="URL VOD Twitch invalide (attendu : https://www.twitch.tv/videos/...)",
+            )
 
         date_str = (body.date_str or datetime.now().strftime("%d-%m-%Y")).strip()
         job = {
@@ -775,9 +817,10 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
     ):
         bh = body.buzzheavier_url.strip() if body.buzzheavier_url is not None else None
         gf = body.gofile_url.strip() if body.gofile_url is not None else None
-        for label, val in (("Buzzheavier", bh), ("Gofile", gf)):
-            if val and not (val.startswith("https://") or val.startswith("http://")):
-                raise HTTPException(status_code=400, detail=f"URL {label} invalide")
+        if bh and not BUZZHEAVIER_URL_RE.match(bh):
+            raise HTTPException(status_code=400, detail="URL Buzzheavier invalide")
+        if gf and not GOFILE_URL_RE.match(gf):
+            raise HTTPException(status_code=400, detail="URL Gofile invalide")
         mirrored_at = time.time() if (bh or gf) else None
         updated = db.update_vod_mirrors(
             yt_video_id,

@@ -25,6 +25,7 @@ from twitch_dvr.config import (
 )
 from twitch_dvr.db import DVRDatabase
 from twitch_dvr.notify import DiscordNotifier
+from twitch_dvr.utils import sanitize_discord_text
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 DIST_DIR = os.path.join(BASE_DIR, "public-web", "dist")
@@ -83,13 +84,12 @@ def _mirror_days_left(mirrored_at, retention_days, now_ts):
 
 
 def _hash_client_ip(request: Request):
-    xff = request.headers.get("x-forwarded-for", "").strip()
-    if xff:
-        raw_ip = xff.split(",")[0].strip()
-    elif request.client and request.client.host:
-        raw_ip = request.client.host
-    else:
-        raw_ip = "unknown"
+    peer_host = request.client.host if request.client and request.client.host else "unknown"
+    raw_ip = peer_host
+    if peer_host in ("127.0.0.1", "::1"):
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            raw_ip = xff.split(",")[0].strip()
     salt = os.environ.get("PUBLIC_REQUEST_SALT", "twitch-dvr-public").strip()
     return hashlib.sha256(f"{salt}:{raw_ip}".encode("utf-8")).hexdigest()[:32]
 
@@ -117,12 +117,22 @@ def create_public_app(
         )
 
     app = FastAPI(title="VOD Archive", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        return response
+
     dist_index = os.path.join(DIST_DIR, "index.html")
     dist_assets = os.path.join(DIST_DIR, "assets")
     use_dist = os.path.isfile(dist_index)
     if use_dist and os.path.isdir(dist_assets):
         app.mount("/assets", StaticFiles(directory=dist_assets), name="assets")
-    if os.path.isdir(STATIC_DIR):
+    elif os.path.isdir(STATIC_DIR):
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     def _get_cfg():
@@ -267,6 +277,16 @@ def create_public_app(
 
     @app.post("/api/public/request")
     def submit_vod_request(body: VodRequestBody, request: Request):
+        sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "same-site", "none"):
+            raise HTTPException(status_code=403, detail="Requête cross-origin bloquée.")
+        origin = (request.headers.get("origin") or "").strip()
+        if origin:
+            origin_netloc = urllib.parse.urlparse(origin).netloc.lower()
+            host = (request.headers.get("host") or "").strip().lower()
+            if not origin_netloc or origin_netloc != host:
+                raise HTTPException(status_code=403, detail="Requête cross-origin bloquée.")
+
         c = _get_cfg()
         _, excluded_lower = _public_streamer_maps(c)
 
@@ -279,7 +299,7 @@ def create_public_app(
         if reason_key not in ALLOWED_REASONS:
             reason_key = "other"
         reason_label = ALLOWED_REASONS[reason_key]
-        clean_msg = (body.message or "").strip()[:300]
+        clean_msg = sanitize_discord_text(body.message, max_len=300)
 
         if db.has_recent_open_request(vid, within_seconds=REQUEST_DEDUP_SECONDS):
             return {

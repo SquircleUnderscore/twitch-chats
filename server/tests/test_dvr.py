@@ -981,7 +981,7 @@ def test_public_app_filters_isolation_requests_and_admin_sync(tmp_path, monkeypa
 
     fake_notifier = FakeNotifier()
     pub_app = create_public_app(config_path=cfg_path, env_path=env_path, notifier=fake_notifier)
-    pub_client = TestClient(pub_app)
+    pub_client = TestClient(pub_app, client=("127.0.0.1", 50000))
 
     meta = pub_client.get("/api/public/meta").json()
     assert meta["total_vods"] == 2
@@ -1115,7 +1115,7 @@ def test_catalog_export_and_github_publish(tmp_path, monkeypatch):
     # Test /catalog.json and /api/request alias on public app
     fake_notifier = FakeNotifier()
     pub_app = create_public_app(config_path=cfg_path, env_path=env_path, notifier=fake_notifier)
-    pub_client = TestClient(pub_app)
+    pub_client = TestClient(pub_app, client=("127.0.0.1", 50000))
     cat_resp = pub_client.get("/catalog.json")
     assert cat_resp.status_code == 200
     assert len(cat_resp.json()["vods"]) == 1
@@ -1177,3 +1177,111 @@ def test_catalog_export_and_github_publish(tmp_path, monkeypatch):
     assert r3["status"] == "published"
     assert len(put_calls) == 2
     assert put_calls[1]["sha"] == "sha_1"
+
+
+def test_security_hardening(tmp_path, monkeypatch):
+    from twitch_dvr.utils import sanitize_discord_text, sanitize_filename
+
+    # 1. Filename & Discord sanitization
+    assert ";" not in sanitize_filename("title;type=text/html,extra")
+    assert "," not in sanitize_filename("title;type=text/html,extra")
+    cleaned_disc = sanitize_discord_text("hello @everyone [click](https://evil.example) ```code```\nline2")
+    assert "@everyone" not in cleaned_disc
+    assert "[click]" not in cleaned_disc
+    assert "```" not in cleaned_disc
+    assert "\n" not in cleaned_disc
+
+    # 2. app.js has no inline dynamic onclick interpolations
+    app_js_path = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "twitch_dvr", "web", "static", "app.js"
+    )
+    with open(app_js_path, "r", encoding="utf-8") as f:
+        app_js = f.read()
+    assert 'onclick="openMirrorModal(' not in app_js
+    assert 'onclick="enqueueOrphan(' not in app_js
+    assert "&#39;" in app_js
+
+    # 3. Admin panel CSRF, docs disabled, URL validation, symlink protection, security headers
+    cfg_path, env_path, root_dir = _make_test_env(tmp_path)
+    monkeypatch.delenv("WEB_ADMIN_PASSWORD", raising=False)
+    db = DVRDatabase(str(root_dir))
+    db.upsert_vod_catalog({
+        "yt_video_id": "sec_1",
+        "streamer": "Zawa_Prod",
+        "title": "Sec VOD",
+        "published_at": time.time(),
+    })
+    admin_app = create_app(config_path=cfg_path, env_path=env_path)
+    admin_client = TestClient(admin_app)
+
+    res_health = admin_client.get("/api/health")
+    assert res_health.status_code == 200
+    assert res_health.headers.get("X-Frame-Options") == "DENY"
+    assert res_health.headers.get("X-Content-Type-Options") == "nosniff"
+    assert admin_client.get("/api/docs").status_code == 404
+
+    assert admin_client.post(
+        "/api/rattrapage/twitch-vod",
+        json={"streamer": "Zawa_Prod", "vod_url": "https://www.twitch.tv/videos/123456"},
+        headers={"Origin": "https://evil.example"},
+    ).status_code == 403
+    assert admin_client.post(
+        "/api/rattrapage/twitch-vod",
+        json={"streamer": "Zawa_Prod", "vod_url": "https://www.twitch.tv/videos/123456"},
+        headers={"Sec-Fetch-Site": "cross-site"},
+    ).status_code == 403
+    assert admin_client.post(
+        "/api/rattrapage/twitch-vod",
+        json={"streamer": "Zawa_Prod", "vod_url": "http://127.0.0.1:8090/"},
+    ).status_code == 400
+    assert admin_client.post(
+        "/api/rattrapage/twitch-vod",
+        json={"streamer": "Zawa_Prod", "vod_url": "https://evil.example/v/1"},
+    ).status_code == 400
+    assert admin_client.post(
+        "/api/rattrapage/twitch-vod",
+        json={"streamer": "Zawa_Prod", "vod_url": "https://www.twitch.tv/videos/123456"},
+        headers={"Origin": "http://testserver"},
+    ).status_code == 200
+
+    assert admin_client.put(
+        "/api/catalog/sec_1/mirrors",
+        json={"buzzheavier_url": "https://evil.example/x"},
+    ).status_code == 400
+    assert admin_client.put(
+        "/api/catalog/sec_1/mirrors",
+        json={"buzzheavier_url": "https://buzzheavier.com/abc", "gofile_url": "https://gofile.io/d/xyz"},
+    ).status_code == 200
+
+    # Symlink escape rejected
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"secret")
+    zawa_dir = tmp_path / "replay" / "Zawa_Prod"
+    zawa_dir.mkdir(parents=True, exist_ok=True)
+    link_path = zawa_dir / "escape.mp4"
+    os.symlink(str(outside), str(link_path))
+    assert admin_client.post(
+        "/api/rattrapage/enqueue-local",
+        json={"streamer": "Zawa_Prod", "file_path": str(link_path)},
+    ).status_code == 400
+
+    # 4. Public server: headers, cross-origin rejection, XFF spoofing blocked
+    now = time.time()
+    for vid in ("sp_1", "sp_2", "sp_3", "sp_4"):
+        db.upsert_vod_catalog({"yt_video_id": vid, "streamer": "Zawa_Prod", "title": vid, "published_at": now})
+    pub_app = create_public_app(config_path=cfg_path, env_path=env_path, notifier=FakeNotifier())
+    pub_ext = TestClient(pub_app, client=("203.0.113.9", 50000))
+
+    p_health = pub_ext.get("/api/health")
+    assert p_health.headers.get("X-Frame-Options") == "DENY"
+    assert p_health.headers.get("X-Content-Type-Options") == "nosniff"
+    assert pub_ext.post(
+        "/api/request",
+        json={"yt_video_id": "sp_1"},
+        headers={"Origin": "https://evil.example"},
+    ).status_code == 403
+
+    assert pub_ext.post("/api/request", json={"yt_video_id": "sp_1"}, headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 200
+    assert pub_ext.post("/api/request", json={"yt_video_id": "sp_2"}, headers={"X-Forwarded-For": "2.2.2.2"}).status_code == 200
+    assert pub_ext.post("/api/request", json={"yt_video_id": "sp_3"}, headers={"X-Forwarded-For": "3.3.3.3"}).status_code == 200
+    assert pub_ext.post("/api/request", json={"yt_video_id": "sp_4"}, headers={"X-Forwarded-For": "4.4.4.4"}).status_code == 429

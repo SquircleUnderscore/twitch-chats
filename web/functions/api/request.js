@@ -21,6 +21,20 @@ function jsonResponse(obj, status = 200) {
   })
 }
 
+function sanitizeDiscordText(text, maxLen = 300) {
+  return String(text || "")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/```/g, "'''")
+    .replace(/\[/g, "(")
+    .replace(/\]/g, ")")
+    .replace(/</g, "‹")
+    .replace(/>/g, "›")
+    .replace(/@/g, "@\u200b")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen)
+}
+
 export async function onRequestPost(context) {
   const { request, env } = context
   const webhookUrl = String(env.DISCORD_WEBHOOK_URL || "").trim()
@@ -28,6 +42,27 @@ export async function onRequestPost(context) {
 
   if (!webhookUrl) {
     return jsonResponse({ detail: "Service de demande non configuré." }, 503)
+  }
+
+  const contentType = (request.headers.get("Content-Type") || "").toLowerCase()
+  if (!contentType.includes("application/json")) {
+    return jsonResponse({ detail: "Content-Type application/json requis." }, 415)
+  }
+
+  const reqUrl = new URL(request.url)
+  const sfs = (request.headers.get("Sec-Fetch-Site") || "").trim().toLowerCase()
+  if (sfs && sfs !== "same-origin") {
+    return jsonResponse({ detail: "Requête cross-origin bloquée." }, 403)
+  }
+  const origin = (request.headers.get("Origin") || "").trim()
+  if (origin) {
+    try {
+      if (new URL(origin).origin !== reqUrl.origin) {
+        return jsonResponse({ detail: "Requête cross-origin bloquée." }, 403)
+      }
+    } catch {
+      return jsonResponse({ detail: "Requête cross-origin bloquée." }, 403)
+    }
   }
 
   let body
@@ -42,11 +77,29 @@ export async function onRequestPost(context) {
     return jsonResponse({ detail: "Identifiant vidéo invalide." }, 400)
   }
 
-  const streamer = String(body.streamer || "Inconnu").trim().slice(0, 48)
-  const title = String(body.title || "VOD").trim().slice(0, 200)
+  // Verify video exists in the authoritative catalog.json (ignores client streamer/title)
+  let vod = null
+  try {
+    const catRes = await env.ASSETS.fetch(new Request(new URL("/catalog.json", request.url)))
+    if (!catRes.ok) {
+      return jsonResponse({ detail: "Catalogue temporairement indisponible." }, 503)
+    }
+    const catalog = await catRes.json()
+    const vods = Array.isArray(catalog?.vods) ? catalog.vods : []
+    vod = vods.find((v) => v && v.yt_video_id === videoId) || null
+  } catch {
+    return jsonResponse({ detail: "Catalogue temporairement indisponible." }, 503)
+  }
+
+  if (!vod) {
+    return jsonResponse({ detail: "VOD introuvable." }, 404)
+  }
+
+  const streamer = sanitizeDiscordText(vod.streamer || "Inconnu", 48)
+  const title = sanitizeDiscordText(vod.title || "VOD", 200)
   const reasonKey = String(body.reason || "blocked_no_mirror").trim()
   const reasonLabel = REASON_LABELS[reasonKey] || REASON_LABELS.other
-  const message = String(body.message || "").trim().slice(0, 300)
+  const message = sanitizeDiscordText(body.message || "", 300)
 
   const cache = caches.default
   const dedupKey = new Request(`https://cache.local/vod-req/vid/${videoId}`)

@@ -1,5 +1,7 @@
 let currentTab = "overview";
 let cachedStreamers = [];
+let cachedOrphans = [];
+let cachedRequests = [];
 let previewStreamerName = null;
 let streamerModalObj = null;
 let previewModalObj = null;
@@ -38,7 +40,13 @@ function esc(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeHttpUrl(url) {
+  const s = String(url ?? "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
 }
 
 function fmtBytes(b) {
@@ -271,17 +279,17 @@ async function loadJobs() {
       const mTs = j.mirrored_at || j.finished_at || j.updated_at || j.created_at;
       if (j.yt_video_id) {
         const ytLabel = isBlocked ? "YouTube (bloqué)" : "YouTube";
-        links.push(`<a class="badge bg-red-lt text-decoration-none" target="_blank" href="https://youtu.be/${esc(j.yt_video_id)}">${ytLabel}</a>`);
+        links.push(`<a class="badge bg-red-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="https://youtu.be/${esc(encodeURIComponent(j.yt_video_id))}">${ytLabel}</a>`);
       }
-      if (j.buzzheavier_url) {
-        links.push(`<a class="badge bg-orange-lt text-decoration-none" target="_blank" href="${esc(j.buzzheavier_url)}" title="Estimation sans téléchargement (~60j, permanent si ≥ 30 DL / 60j)">Buzzheavier (${esc(fmtMirrorCountdown(mTs, 60))})</a>`);
+      if (safeHttpUrl(j.buzzheavier_url)) {
+        links.push(`<a class="badge bg-orange-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="${esc(safeHttpUrl(j.buzzheavier_url))}" title="Estimation sans téléchargement (~60j, permanent si ≥ 30 DL / 60j)">Buzzheavier (${esc(fmtMirrorCountdown(mTs, 60))})</a>`);
       }
-      if (j.gofile_url) {
-        links.push(`<a class="badge bg-teal-lt text-decoration-none" target="_blank" href="${esc(j.gofile_url)}" title="Estimation sans téléchargement (~10j d'inactivité)">Gofile (${esc(fmtMirrorCountdown(mTs, 10))})</a>`);
+      if (safeHttpUrl(j.gofile_url)) {
+        links.push(`<a class="badge bg-teal-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="${esc(safeHttpUrl(j.gofile_url))}" title="Estimation sans téléchargement (~10j d'inactivité)">Gofile (${esc(fmtMirrorCountdown(mTs, 10))})</a>`);
       }
       if (j.chat_gh_ref) {
-        if (j.chat_gh_url) {
-          links.push(`<a class="badge bg-purple-lt text-decoration-none" target="_blank" href="${esc(j.chat_gh_url)}" title="${esc(j.chat_gh_ref)}">Chat GH</a>`);
+        if (safeHttpUrl(j.chat_gh_url)) {
+          links.push(`<a class="badge bg-purple-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="${esc(safeHttpUrl(j.chat_gh_url))}" title="${esc(j.chat_gh_ref)}">Chat GH</a>`);
         } else {
           links.push(`<span class="badge bg-purple-lt" title="${esc(j.chat_gh_ref)}">Chat GH</span>`);
         }
@@ -302,12 +310,12 @@ async function loadJobs() {
 
       const actions = [];
       if (j.state !== "done") {
-        actions.push(`<button class="btn btn-sm btn-outline-primary" onclick="retryJob('${esc(j.job_id)}')">Relancer</button>`);
+        actions.push(`<button class="btn btn-sm btn-outline-primary" data-action="retry" data-job-id="${esc(j.job_id)}">Relancer</button>`);
       }
       if (j.has_local_mp4) {
-        actions.push(`<button class="btn btn-sm btn-outline-warning" onclick="mirrorJob('${esc(j.job_id)}')">Miroir</button>`);
+        actions.push(`<button class="btn btn-sm btn-outline-warning" data-action="mirror" data-job-id="${esc(j.job_id)}">Miroir</button>`);
       }
-      actions.push(`<button class="btn btn-sm btn-outline-danger" onclick="deleteJob('${esc(j.job_id)}')">Suppr</button>`);
+      actions.push(`<button class="btn btn-sm btn-outline-danger" data-action="delete" data-job-id="${esc(j.job_id)}">Suppr</button>`);
 
       return `<tr>
         <td class="text-nowrap small">${fmtDate(j.created_at)}</td>
@@ -384,9 +392,9 @@ async function loadStreamers() {
               ${visBadges.length ? `<br/>${visBadges.join("")}` : ""}
             </div>
             <div class="btn-list">
-              <button class="btn btn-sm btn-outline-primary" onclick="openEditStreamerModal('${esc(s.name)}')">Modifier</button>
-              <button class="btn btn-sm btn-outline-secondary" onclick="openPreviewModal('${esc(s.name)}')">Aperçu miniature</button>
-              <button class="btn btn-sm btn-outline-danger ms-auto" onclick="removeStreamer('${esc(s.name)}')">Supprimer</button>
+              <button class="btn btn-sm btn-outline-primary" data-action="edit" data-streamer="${esc(s.name)}">Modifier</button>
+              <button class="btn btn-sm btn-outline-secondary" data-action="preview" data-streamer="${esc(s.name)}">Aperçu miniature</button>
+              <button class="btn btn-sm btn-outline-danger ms-auto" data-action="delete" data-streamer="${esc(s.name)}">Supprimer</button>
             </div>
           </div>
         </div>
@@ -527,17 +535,18 @@ async function loadStreamersForSelect() {
 async function loadOrphans() {
   try {
     const data = await (await api("/api/rattrapage/orphans")).json();
+    cachedOrphans = data.orphans || [];
     const tbody = document.getElementById("orphans-body");
-    if (!data.orphans.length) {
+    if (!cachedOrphans.length) {
       tbody.innerHTML = `<tr><td colspan="4" class="text-secondary">Aucun fichier orphelin détecté dans data/replay/.</td></tr>`;
       return;
     }
-    tbody.innerHTML = data.orphans.map(o => `<tr>
+    tbody.innerHTML = cachedOrphans.map((o, idx) => `<tr>
       <td><strong>${esc(o.streamer)}</strong></td>
       <td class="small">${esc(o.filename)} ${o.has_vtt ? '<span class="badge bg-secondary-lt">VTT</span>' : ''}</td>
       <td class="text-nowrap">${fmtBytes(o.size_bytes)}</td>
       <td class="text-end">
-        <button class="btn btn-sm btn-primary" onclick="enqueueOrphan('${esc(o.streamer)}', '${esc(o.file_path.replace(/'/g, "\\'"))}')">Injecter en file</button>
+        <button class="btn btn-sm btn-primary" data-action="enqueue-orphan" data-idx="${idx}">Injecter en file</button>
       </td>
     </tr>`).join("");
   } catch (e) { showToast(e.message, "error"); }
@@ -668,32 +677,32 @@ async function loadRequests() {
   if (st) params.set("status", st);
   try {
     const data = await (await api("/api/requests?" + params.toString())).json();
+    cachedRequests = data.requests || [];
     updateRequestsBadge(data.open_count || 0);
     const tbody = document.getElementById("requests-body");
-    if (!data.requests.length) {
+    if (!cachedRequests.length) {
       tbody.innerHTML = `<tr><td colspan="6" class="text-secondary">Aucune demande trouvée.</td></tr>`;
       return;
     }
-    tbody.innerHTML = data.requests.map(r => {
+    tbody.innerHTML = cachedRequests.map(r => {
       const statusBadge = r.status === "open"
         ? `<span class="badge bg-yellow-lt">En attente</span>`
         : `<span class="badge bg-green-lt">Résolue</span>`;
       const reasonLabel = REQ_REASON_LABELS[r.reason] || r.reason;
       const msgHtml = r.message ? `<div class="text-secondary small mt-1">« ${esc(r.message)} »</div>` : "";
-      const bhEsc = esc((r.buzzheavier_url || "").replace(/'/g, "\\'"));
-      const gfEsc = esc((r.gofile_url || "").replace(/'/g, "\\'"));
+      const reqId = Number(r.id);
       const actions = [
-        `<button class="btn btn-sm btn-outline-primary" onclick="openMirrorModal('${esc(r.yt_video_id)}', '${esc((r.title || "").replace(/'/g, "\\'"))}', '${bhEsc}', '${gfEsc}')">Miroirs</button>`,
+        `<button class="btn btn-sm btn-outline-primary" data-action="mirrors" data-req-id="${reqId}">Miroirs</button>`,
       ];
       if (r.status === "open") {
-        actions.push(`<button class="btn btn-sm btn-outline-success" onclick="resolveRequest(${r.id})">Résolu</button>`);
+        actions.push(`<button class="btn btn-sm btn-outline-success" data-action="resolve" data-req-id="${reqId}">Résolu</button>`);
       }
-      actions.push(`<button class="btn btn-sm btn-outline-danger" onclick="deleteRequest(${r.id})">Suppr</button>`);
+      actions.push(`<button class="btn btn-sm btn-outline-danger" data-action="delete" data-req-id="${reqId}">Suppr</button>`);
       return `<tr>
         <td class="text-nowrap small">${fmtDate(r.created_at)}</td>
         <td><strong>${esc(r.streamer)}</strong></td>
         <td>
-          <a href="https://youtu.be/${esc(r.yt_video_id)}" target="_blank" class="text-reset">${esc(r.title)}</a>
+          <a href="https://youtu.be/${esc(encodeURIComponent(r.yt_video_id))}" target="_blank" rel="noopener noreferrer" class="text-reset">${esc(r.title)}</a>
           ${msgHtml}
         </td>
         <td class="small">${esc(reasonLabel)}</td>
@@ -806,6 +815,49 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("jobs-filter-state").addEventListener("change", loadJobs);
   document.getElementById("jobs-filter-q").addEventListener("keydown", e => {
     if (e.key === "Enter") loadJobs();
+  });
+
+  document.getElementById("jobs-body").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const jobId = btn.dataset.jobId;
+    if (!jobId) return;
+    if (btn.dataset.action === "retry") retryJob(jobId);
+    else if (btn.dataset.action === "mirror") mirrorJob(jobId);
+    else if (btn.dataset.action === "delete") deleteJob(jobId);
+  });
+
+  document.getElementById("streamers-grid").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const name = btn.dataset.streamer;
+    if (!name) return;
+    if (btn.dataset.action === "edit") openEditStreamerModal(name);
+    else if (btn.dataset.action === "preview") openPreviewModal(name);
+    else if (btn.dataset.action === "delete") removeStreamer(name);
+  });
+
+  document.getElementById("orphans-body").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-action='enqueue-orphan']");
+    if (!btn) return;
+    const idx = parseInt(btn.dataset.idx, 10);
+    const o = cachedOrphans[idx];
+    if (o) enqueueOrphan(o.streamer, o.file_path);
+  });
+
+  document.getElementById("requests-body").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const reqId = parseInt(btn.dataset.reqId, 10);
+    if (!Number.isFinite(reqId)) return;
+    if (btn.dataset.action === "mirrors") {
+      const r = cachedRequests.find(x => Number(x.id) === reqId);
+      if (r) openMirrorModal(r.yt_video_id, r.title || "", r.buzzheavier_url || "", r.gofile_url || "");
+    } else if (btn.dataset.action === "resolve") {
+      resolveRequest(reqId);
+    } else if (btn.dataset.action === "delete") {
+      deleteRequest(reqId);
+    }
   });
 
   loadOverview();

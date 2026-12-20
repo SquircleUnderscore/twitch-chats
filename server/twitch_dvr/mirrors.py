@@ -308,6 +308,7 @@ def upload_to_gofile(file_path, curl_path="/usr/bin/curl"):
     if not file_path or not os.path.exists(file_path):
         return None, "Fichier introuvable"
 
+    escaped_path = file_path.replace("\\", "\\\\").replace('"', '\\"')
     cmd = [
         curl_path,
         "-sS",
@@ -315,7 +316,7 @@ def upload_to_gofile(file_path, curl_path="/usr/bin/curl"):
         "--connect-timeout", "30",
         "--max-time", "7200",
         "-X", "POST",
-        "-F", f"file=@{file_path}",
+        "-F", f'file=@"{escaped_path}"',
         "https://upload.gofile.io/uploadfile",
     ]
     try:
