@@ -169,6 +169,10 @@ async function loadOverview() {
       disk.free_gb < th.critical_free_gb ? "bg-red" :
       disk.free_gb < th.min_free_gb ? "bg-yellow" : "bg-green"
     );
+    const diskDetail = document.getElementById("kpi-disk-detail");
+    if (diskDetail) {
+      diskDetail.textContent = `${disk.used_gb.toFixed(1)} / ${disk.total_gb.toFixed(1)} Go utilisés (${disk.used_percent.toFixed(0)} %)`;
+    }
 
     const q = data.quota;
     document.getElementById("kpi-quota").textContent =
@@ -221,7 +225,23 @@ async function loadOverview() {
   }
 }
 
-function stateBadge(state) {
+function fmtMirrorCountdown(baseTs, retentionDays) {
+  if (!baseTs) return `~${retentionDays}j`;
+  const expiresAt = baseTs + retentionDays * 86400;
+  const remSec = expiresAt - Date.now() / 1000;
+  if (remSec <= 0) return "expiré ?";
+  if (remSec >= 86400) return `~${Math.ceil(remSec / 86400)}j`;
+  return `~${Math.max(1, Math.ceil(remSec / 3600))}h`;
+}
+
+function stateBadge(job) {
+  const state = typeof job === "string" ? job : job.state;
+  const copyStatus = typeof job === "object" ? String(job.copyright_status || "") : "";
+  if (state === "done" && copyStatus.startsWith("blocked")) {
+    const hasMirror = !!(job.buzzheavier_url || job.gofile_url);
+    return `<span class="badge bg-orange-lt" title="${esc(copyStatus)}">Bloqué copyright</span>` +
+      (hasMirror ? `<div class="text-secondary small mt-1">Miroirs actifs</div>` : "");
+  }
   const map = {
     pending_download: ["bg-secondary-lt", "Téléchargement"],
     pending_remux: ["bg-cyan-lt", "Remux / Concat"],
@@ -250,10 +270,25 @@ async function loadJobs() {
     }
     tbody.innerHTML = data.jobs.map(j => {
       const links = [];
-      if (j.yt_video_id) links.push(`<a class="badge bg-red-lt text-decoration-none" target="_blank" href="https://youtu.be/${esc(j.yt_video_id)}">YouTube</a>`);
-      if (j.buzzheavier_url) links.push(`<a class="badge bg-orange-lt text-decoration-none" target="_blank" href="${esc(j.buzzheavier_url)}">Buzzheavier</a>`);
-      if (j.gofile_url) links.push(`<a class="badge bg-teal-lt text-decoration-none" target="_blank" href="${esc(j.gofile_url)}">Gofile</a>`);
-      if (j.chat_gh_ref) links.push(`<span class="badge bg-purple-lt" title="${esc(j.chat_gh_ref)}">Chat GH</span>`);
+      const isBlocked = String(j.copyright_status || "").startsWith("blocked");
+      const mTs = j.mirrored_at || j.finished_at || j.updated_at || j.created_at;
+      if (j.yt_video_id) {
+        const ytLabel = isBlocked ? "YouTube (bloqué)" : "YouTube";
+        links.push(`<a class="badge bg-red-lt text-decoration-none" target="_blank" href="https://youtu.be/${esc(j.yt_video_id)}">${ytLabel}</a>`);
+      }
+      if (j.buzzheavier_url) {
+        links.push(`<a class="badge bg-orange-lt text-decoration-none" target="_blank" href="${esc(j.buzzheavier_url)}" title="Estimation sans téléchargement (~60j, permanent si ≥ 30 DL / 60j)">Buzzheavier (${esc(fmtMirrorCountdown(mTs, 60))})</a>`);
+      }
+      if (j.gofile_url) {
+        links.push(`<a class="badge bg-teal-lt text-decoration-none" target="_blank" href="${esc(j.gofile_url)}" title="Estimation sans téléchargement (~10j d'inactivité)">Gofile (${esc(fmtMirrorCountdown(mTs, 10))})</a>`);
+      }
+      if (j.chat_gh_ref) {
+        if (j.chat_gh_url) {
+          links.push(`<a class="badge bg-purple-lt text-decoration-none" target="_blank" href="${esc(j.chat_gh_url)}" title="${esc(j.chat_gh_ref)}">Chat GH</a>`);
+        } else {
+          links.push(`<span class="badge bg-purple-lt" title="${esc(j.chat_gh_ref)}">Chat GH</span>`);
+        }
+      }
 
       let progHtml = "";
       if (j.progress_label || (j.progress_pct !== null && j.progress_pct !== undefined)) {
@@ -281,7 +316,7 @@ async function loadJobs() {
         <td class="text-nowrap small">${fmtDate(j.created_at)}</td>
         <td><strong>${esc(j.streamer)}</strong></td>
         <td><div>${esc(j.raw_title)}</div>${progHtml}${errHtml}${retryNote}</td>
-        <td>${stateBadge(j.state)}</td>
+        <td>${stateBadge(j)}</td>
         <td class="d-flex flex-wrap gap-1">${links.join("") || '<span class="text-secondary">—</span>'}</td>
         <td class="text-end text-nowrap"><div class="btn-list justify-content-end">${actions.join("")}</div></td>
       </tr>`;
@@ -328,6 +363,13 @@ async function loadStreamers() {
       const statusBadge = s.enabled
         ? `<span class="badge bg-green-lt">Actif</span>`
         : `<span class="badge bg-secondary-lt">En pause</span>`;
+      const visBadges = [];
+      if (s.include_in_general_playlist === false) {
+        visBadges.push(`<span class="badge bg-yellow-lt me-1 mt-1">Hors playlist gén.</span>`);
+      }
+      if (s.include_in_description === false) {
+        visBadges.push(`<span class="badge bg-yellow-lt mt-1">Hors description</span>`);
+      }
       return `<div class="col-md-6 col-lg-4">
         <div class="card">
           <div class="card-body">
@@ -339,6 +381,7 @@ async function loadStreamers() {
             <div class="text-secondary small mb-2">
               Couleur : <code>${esc(s.text_color)}</code> • Assombrissement : <code>${s.bg_darken}</code><br/>
               Playlist : <code>${esc(s.playlist_id || "—")}</code>
+              ${visBadges.length ? `<br/>${visBadges.join("")}` : ""}
             </div>
             <div class="btn-list">
               <button class="btn btn-sm btn-outline-primary" onclick="openEditStreamerModal('${esc(s.name)}')">Modifier</button>
@@ -363,6 +406,8 @@ function openAddStreamerModal() {
   document.getElementById("sm-color-picker").value = "#ffffff";
   document.getElementById("sm-darken").value = "0.5";
   document.getElementById("sm-enabled").checked = true;
+  document.getElementById("sm-in-general").checked = true;
+  document.getElementById("sm-in-desc").checked = true;
   document.getElementById("sm-white-bg").checked = false;
   document.getElementById("sm-white-wrap").classList.remove("d-none");
   document.getElementById("sm-bg-file").value = "";
@@ -384,6 +429,8 @@ function openEditStreamerModal(name) {
   }
   document.getElementById("sm-darken").value = String(s.bg_darken ?? 0.5);
   document.getElementById("sm-enabled").checked = !!s.enabled;
+  document.getElementById("sm-in-general").checked = s.include_in_general_playlist !== false;
+  document.getElementById("sm-in-desc").checked = s.include_in_description !== false;
   document.getElementById("sm-white-wrap").classList.add("d-none");
   document.getElementById("sm-bg-file").value = "";
   streamerModalObj.show();
@@ -396,6 +443,8 @@ async function saveStreamerModal() {
   const text_color = document.getElementById("sm-color").value.trim();
   const bg_darken = parseFloat(document.getElementById("sm-darken").value || "0.5");
   const enabled = document.getElementById("sm-enabled").checked;
+  const include_in_general_playlist = document.getElementById("sm-in-general").checked;
+  const include_in_description = document.getElementById("sm-in-desc").checked;
   const bgFile = document.getElementById("sm-bg-file").files[0];
 
   try {
@@ -405,6 +454,7 @@ async function saveStreamerModal() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name, playlist_id, text_color, bg_darken, enabled,
+          include_in_general_playlist, include_in_description,
           create_white_bg: document.getElementById("sm-white-bg").checked,
         }),
       });
@@ -412,7 +462,10 @@ async function saveStreamerModal() {
       await api(`/api/streamers/${encodeURIComponent(name)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ playlist_id, text_color, bg_darken, enabled }),
+        body: JSON.stringify({
+          playlist_id, text_color, bg_darken, enabled,
+          include_in_general_playlist, include_in_description,
+        }),
       });
     }
 
@@ -520,7 +573,10 @@ async function submitTwitchVod() {
 
 async function loadSettings() {
   try {
-    const s = await (await api("/api/settings")).json();
+    const [s, stData] = await Promise.all([
+      api("/api/settings").then(r => r.json()),
+      api("/api/streamers").then(r => r.json()),
+    ]);
     document.getElementById("set-concat-grace").value = s.concat_grace_seconds;
     document.getElementById("set-max-concat").value = s.max_concat_total_seconds;
     document.getElementById("set-poll-interval").value = s.poll_interval_seconds;
@@ -533,7 +589,37 @@ async function loadSettings() {
     document.getElementById("set-copy-attempts").value = s.copyright_check_max_attempts;
     document.getElementById("set-enable-vtt").checked = !!s.enable_vtt_captions;
     document.getElementById("set-enable-mirror").checked = !!s.enable_copyright_mirror;
+
+    const tbody = document.getElementById("settings-streamers-body");
+    if (tbody) {
+      tbody.innerHTML = stData.streamers.map(st => `<tr>
+        <td><span class="color-dot me-2" style="background:${esc(st.text_color)}"></span><strong>${esc(st.name)}</strong></td>
+        <td class="text-center">
+          <input class="form-check-input" type="checkbox" ${st.include_in_general_playlist !== false ? "checked" : ""}
+            onchange="toggleStreamerVisibility('${esc(st.name)}', 'include_in_general_playlist', this.checked)" />
+        </td>
+        <td class="text-center">
+          <input class="form-check-input" type="checkbox" ${st.include_in_description !== false ? "checked" : ""}
+            onchange="toggleStreamerVisibility('${esc(st.name)}', 'include_in_description', this.checked)" />
+        </td>
+      </tr>`).join("") || `<tr><td colspan="3" class="text-secondary">Aucun streamer configuré.</td></tr>`;
+    }
   } catch (e) { showToast(e.message, "error"); }
+}
+
+async function toggleStreamerVisibility(name, field, checked) {
+  try {
+    await api(`/api/streamers/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [field]: !!checked }),
+    });
+    const label = field === "include_in_general_playlist" ? "playlist générale" : "descriptions";
+    showToast(`${name} : ${label} ${checked ? "activée" : "désactivée"}.`);
+  } catch (e) {
+    showToast(e.message, "error");
+    loadSettings();
+  }
 }
 
 async function saveSettings() {

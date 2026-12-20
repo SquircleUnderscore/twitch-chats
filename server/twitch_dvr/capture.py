@@ -2,6 +2,7 @@
 
 from collections import deque
 from datetime import datetime
+import json
 import logging
 import os
 import subprocess
@@ -155,8 +156,7 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                     "--loglevel", "info",
                     f"twitch.tv/{streamer}",
                     "1080p60,1080p,best",
-                    "--twitch-disable-ads",
-                    "--hls-duration", max_hls_duration,
+                    "--stream-segmented-duration", max_hls_duration,
                     "-o", seg_raw_file,
                 ]
                 tail_buffer = deque(maxlen=30)
@@ -175,6 +175,7 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                 pump_thread.start()
 
                 last_db_push = 0.0
+                active_files_payload = json.dumps([s["raw_file"] for s in segments] + [seg_raw_file])
                 _update_phase(
                     is_live=True,
                     title=seg_title,
@@ -186,6 +187,7 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                     ad_breaks=0,
                     ad_paused_seconds=0.0,
                     grace_until=0.0,
+                    active_files_json=active_files_payload,
                 )
 
                 while proc.poll() is None:
@@ -210,6 +212,7 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                             recording_seconds=round(total_duration + media_clock.elapsed(), 1),
                             ad_breaks=media_clock.ad_breaks,
                             ad_paused_seconds=round(media_clock.total_paused, 1),
+                            active_files_json=active_files_payload,
                         )
                     time.sleep(1)
 
@@ -275,6 +278,7 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                     segment_index=len(segments),
                     recording_seconds=round(total_duration, 1),
                     grace_until=grace_until_ts,
+                    active_files_json=json.dumps([s["raw_file"] for s in segments]),
                 )
 
                 deadline = time.monotonic() + concat_grace_seconds
@@ -299,6 +303,7 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                 ad_breaks=0,
                 ad_paused_seconds=0.0,
                 grace_until=0.0,
+                active_files_json="[]",
             )
 
             if segments:

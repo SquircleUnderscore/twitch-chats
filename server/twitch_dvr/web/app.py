@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 from typing import Optional
+import urllib.parse
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse
@@ -56,6 +57,8 @@ class StreamerCreate(BaseModel):
     text_color: str = "white"
     bg_darken: float = 0.5
     enabled: bool = True
+    include_in_general_playlist: bool = True
+    include_in_description: bool = True
     create_white_bg: bool = False
 
 
@@ -64,6 +67,8 @@ class StreamerUpdate(BaseModel):
     text_color: Optional[str] = None
     bg_darken: Optional[float] = None
     enabled: Optional[bool] = None
+    include_in_general_playlist: Optional[bool] = None
+    include_in_description: Optional[bool] = None
 
 
 class PreviewRequest(BaseModel):
@@ -209,10 +214,21 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         limit: int = Query(default=150, ge=1, le=500),
         _auth: bool = Depends(require_auth),
     ):
+        c = _get_cfg()
+        github_repo = c.get("github_chat_repo", "").strip()
         jobs = db.list_all_jobs(state=state, streamer=streamer, query=q, limit=limit)
         for j in jobs:
             opt_path = j.get("opt_file", "")
             j["has_local_mp4"] = bool(opt_path and os.path.exists(opt_path))
+            chat_ref = (j.get("chat_gh_ref") or "").strip()
+            if chat_ref and github_repo and "/" in chat_ref:
+                tag, filename = chat_ref.split("/", 1)
+                j["chat_gh_url"] = (
+                    f"https://github.com/{github_repo}/releases/download/"
+                    f"{urllib.parse.quote(tag, safe='')}/{urllib.parse.quote(filename, safe='')}"
+                )
+            if (j.get("buzzheavier_url") or j.get("gofile_url")) and not j.get("mirrored_at"):
+                j["mirrored_at"] = j.get("finished_at") or j.get("updated_at") or j.get("created_at")
         return {"jobs": jobs, "counts": db.get_job_counts()}
 
     @app.post("/api/jobs/{job_id}/retry")
@@ -264,6 +280,8 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 "text_color": scfg.get("text_color", "white"),
                 "bg_darken": scfg.get("bg_darken", 0.5),
                 "enabled": bool(scfg.get("enabled", True)),
+                "include_in_general_playlist": bool(scfg.get("include_in_general_playlist", True)),
+                "include_in_description": bool(scfg.get("include_in_description", True)),
                 "base_image": bg_file,
                 "has_background": bool(bg_path and os.path.exists(bg_path)),
                 "background_url": f"/api/backgrounds/{bg_file}" if bg_file else None,
@@ -307,6 +325,8 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 "text_color": body.text_color.strip(),
                 "bg_darken": float(body.bg_darken),
                 "enabled": bool(body.enabled),
+                "include_in_general_playlist": bool(body.include_in_general_playlist),
+                "include_in_description": bool(body.include_in_description),
             }
 
         config_store.update(_mutate)
@@ -330,6 +350,10 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 sc["bg_darken"] = max(0.0, min(1.0, float(body.bg_darken)))
             if body.enabled is not None:
                 sc["enabled"] = bool(body.enabled)
+            if body.include_in_general_playlist is not None:
+                sc["include_in_general_playlist"] = bool(body.include_in_general_playlist)
+            if body.include_in_description is not None:
+                sc["include_in_description"] = bool(body.include_in_description)
 
         config_store.update(_mutate)
         return {"status": "updated", "name": name}
@@ -397,8 +421,10 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         c = _get_cfg()
         root_dir = c["root_dir"]
         active_jobs = db.list_all_jobs(state="active", limit=500)
+        failed_jobs = db.list_all_jobs(state="failed", limit=500)
         tracked = set()
-        for j in active_jobs:
+        download_prefixes = set()
+        for j in active_jobs + failed_jobs:
             for k in ("raw_file", "opt_file"):
                 p = j.get(k)
                 if p:
@@ -407,6 +433,21 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 p = seg.get("raw_file")
                 if p:
                     tracked.add(os.path.abspath(p))
+            if j.get("state") == "pending_download" and j.get("opt_file"):
+                download_prefixes.add(os.path.splitext(os.path.abspath(j["opt_file"]))[0])
+
+        now_ts = time.time()
+        live_map = db.get_all_live_statuses()
+        active_recording_streamers = set()
+        for st_name, st in live_map.items():
+            for p in st.get("active_files") or []:
+                if p:
+                    tracked.add(os.path.abspath(p))
+            if (
+                st.get("phase") in ("recording", "grace_wait")
+                and (now_ts - float(st.get("updated_at") or 0.0)) < 1800
+            ):
+                active_recording_streamers.add(st_name)
 
         orphans = []
         for streamer in c.get("streamers", {}).keys():
@@ -418,6 +459,10 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                     continue
                 full = os.path.abspath(os.path.join(sdir, entry))
                 if full in tracked:
+                    continue
+                if any(full.startswith(pref) for pref in download_prefixes):
+                    continue
+                if entry.endswith(".ts") and streamer in active_recording_streamers:
                     continue
                 try:
                     st = os.stat(full)

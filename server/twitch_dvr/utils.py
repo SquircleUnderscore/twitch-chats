@@ -85,8 +85,8 @@ def build_youtube_title(raw_title, streamer, date_str, max_len=MAX_YOUTUBE_TITLE
     return f"{clean_title}{suffix}"[:max_len]
 
 
-def build_playlist_lines(cfg):
-    """Generate deduplicated playlist URLs from config (general + streamers + extras)."""
+def build_playlist_lines(cfg, current_streamer=None):
+    """Generate deduplicated playlist URLs from config respecting per-streamer isolation flags."""
     urls = []
     seen = set()
 
@@ -95,11 +95,23 @@ def build_playlist_lines(cfg):
             seen.add(url)
             urls.append(url)
 
+    streamers = cfg.get("streamers", {})
+    if current_streamer is not None:
+        cur_scfg = streamers.get(current_streamer, {})
+        if not cur_scfg.get("include_in_general_playlist", True):
+            if cur_scfg.get("include_in_description", True):
+                pid = cur_scfg.get("playlist_id", "").strip()
+                if pid:
+                    _add(f"https://youtube.com/playlist?list={pid}")
+            return urls
+
     general_id = cfg.get("general_playlist_id", "").strip()
     if general_id:
         _add(f"https://youtube.com/playlist?list={general_id}")
 
-    for scfg in cfg.get("streamers", {}).values():
+    for scfg in streamers.values():
+        if not scfg.get("include_in_description", True):
+            continue
         pid = scfg.get("playlist_id", "").strip()
         if pid:
             _add(f"https://youtube.com/playlist?list={pid}")
@@ -120,7 +132,14 @@ def build_youtube_description(cfg, raw_title, streamer, date_str, chapters_list,
         else ""
     )
     chat_tag = f"\n\n[TwChat:{chat_gh_ref}]" if chat_gh_ref else ""
-    playlists_block = "\n".join(build_playlist_lines(cfg))
+    playlist_urls = build_playlist_lines(cfg, current_streamer=streamer)
+    playlists_section = (
+        "# Playlists :\n" + "\n".join(playlist_urls)
+        if playlist_urls
+        else ""
+    )
+    middle_parts = [p for p in (playlists_section,) if p]
+    middle_block = "\n\n" + "\n\n".join(middle_parts) if middle_parts else ""
 
     description = (
         f"# Accéder au chat :\n"
@@ -128,9 +147,8 @@ def build_youtube_description(cfg, raw_title, streamer, date_str, chapters_list,
         f"Vous pouvez aussi activer les sous-titres YouTube, mais c'est moins ergonomique.\n\n"
         f"# Info :\n"
         f"Les VOD sont générées directement depuis le flux Twitch afin de conserver les musiques et de rester accessibles en cas de ban, de réclamation des ayants droit ou au-delà des 60 jours de conservation de Twitch.\n"
-        f"Cependant, certaines productions bloquent la publication sur YouTube. Dans ce cas, contactez-moi sur Discord @squircleunderscore\n\n"
-        f"# Playlists :\n"
-        f"{playlists_block}"
+        f"Cependant, certaines productions bloquent la publication sur YouTube. Dans ce cas, contactez-moi sur Discord @squircleunderscore"
+        f"{middle_block}"
         f"{chapters_section}\n\n"
         f"{safe_title}\n"
         f"{date_str}\n"

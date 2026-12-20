@@ -55,8 +55,8 @@ class FakeNotifier:
     def __init__(self):
         self.events = []
 
-    def notify_error(self, category, streamer, natural_message, error_detail=None, cooldown_seconds=1800):
-        self.events.append((category, streamer, natural_message, error_detail))
+    def notify_error(self, category, streamer, natural_message, error_detail=None, cooldown_seconds=1800, ping=True):
+        self.events.append((category, streamer, natural_message, error_detail, ping))
         return True
 
 
@@ -624,3 +624,158 @@ def test_vod_chat_download_and_new_web_endpoints(tmp_path, monkeypatch):
     _handle_remux(job, cfg, db, FakeNotifier())
     assert db.get_job(job["job_id"])["state"] == "pending_upload"
     assert db.get_job(job["job_id"]).get("progress_label") == ""
+
+
+def test_isolation_discord_formatting_orphans_and_streamlink_flags(tmp_path, monkeypatch):
+    from twitch_dvr.worker import _handle_upload
+
+    cfg_path, env_path, root_dir = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+    cfg["streamers"]["maobigschlong"]["include_in_general_playlist"] = False
+    cfg["streamers"]["maobigschlong"]["include_in_description"] = False
+    save_config(cfg, cfg_path)
+    cfg = load_config(cfg_path)
+
+    # 1. Description isolation: Zawa omits maobigschlong; maobigschlong omits all playlists
+    zawa_desc = build_youtube_description(cfg, "Zawa Live", "Zawa_Prod", "20-12-2026", [], "chats-2026-12/z.json.gz")
+    assert "PL_GEN" in zawa_desc and "PL_ZAWA" in zawa_desc and "PL_EXTRA" in zawa_desc
+    assert "PL_MAO" not in zawa_desc
+
+    mao_desc = build_youtube_description(cfg, "Mao Live", "maobigschlong", "20-12-2026", [], "chats-2026-12/m.json.gz")
+    assert "# Playlists :" not in mao_desc
+    assert "PL_GEN" not in mao_desc and "PL_ZAWA" not in mao_desc and "PL_EXTRA" not in mao_desc and "PL_MAO" not in mao_desc
+    assert "[TwChat:chats-2026-12/m.json.gz]" in mao_desc
+
+    # _handle_upload omits general_playlist_id for maobigschlong
+    db = DVRDatabase(root_dir)
+    mao_mp4 = tmp_path / "mao.mp4"
+    mao_mp4.write_bytes(b"mp4")
+    captured_cmds = []
+
+    def fake_upload_run(cmd, capture_output=True, text=True):
+        captured_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_upload_run)
+    monkeypatch.setattr("twitch_dvr.worker._extract_yt_video_id", lambda *a, **k: "vid_mao")
+    mao_job = {
+        "streamer": "maobigschlong",
+        "raw_title": "Mao Upload",
+        "date_str": "20-12-2026",
+        "opt_file": str(mao_mp4),
+        "has_thumbnail": False,
+        "state": "pending_upload",
+    }
+    db.enqueue(mao_job)
+    _handle_upload(mao_job, cfg, db, FakeNotifier())
+    assert len(captured_cmds) == 1
+    assert "PL_MAO" in captured_cmds[0]
+    assert "PL_GEN" not in captured_cmds[0]
+
+    # 2. DiscordNotifier ping=False vs ping=True
+    dn = DiscordNotifier(webhook_url="https://discord.com/api/webhooks/0/fake", user_id="999888")
+    p_no_ping = dn.build_payload("raz404", "Msg", ping=False)
+    assert "<@999888>" not in p_no_ping["content"]
+    assert p_no_ping["allowed_mentions"] == {"parse": []}
+
+    p_ping = dn.build_payload("raz404", "Err", ping=True)
+    assert p_ping["content"].startswith("<@999888> [raz404] ")
+    assert p_ping["allowed_mentions"] == {"users": ["999888"]}
+
+    # 3. _handle_copyright_check uses ping=False, bold labels, no boilerplate, sets mirrored_at
+    v_path = tmp_path / "copy.mp4"
+    v_path.write_bytes(b"mp4bytes")
+    cj = {
+        "streamer": "raz404",
+        "raw_title": "Music Night",
+        "date_str": "20-12-2026",
+        "opt_file": str(v_path),
+        "yt_video_id": "yt999",
+        "chat_gh_ref": "chats-2026-12/raz_test.json.gz",
+        "state": "pending_copyright_check",
+    }
+    db.enqueue(cj)
+    n_copy = FakeNotifier()
+    monkeypatch.setattr("twitch_dvr.worker.check_youtube_video_status", lambda *a, **k: ("blocked", "Bloque dans FR"))
+    monkeypatch.setattr(
+        "twitch_dvr.worker.upload_to_mirrors",
+        lambda *a, **k: {"buzzheavier": "https://buzzheavier.com/bhX", "gofile": "https://gofile.io/d/gfX", "errors": {}},
+    )
+    _handle_copyright_check(cj, cfg, db, n_copy)
+    saved_cj = db.get_job(cj["job_id"])
+    assert saved_cj["mirrored_at"] > 0
+    assert len(n_copy.events) == 1
+    cat, _, msg, _, ping_flag = n_copy.events[0]
+    assert cat == "yt_copyright_mirrored" and ping_flag is False
+    assert "copie miroir automatiquement" not in msg
+    assert "**YouTubeBlocked** : https://youtu.be/yt999" in msg
+    assert "**Buzzheavier** : https://buzzheavier.com/bhX" in msg
+    assert "**Gofile** : https://gofile.io/d/gfX" in msg
+    assert "**Chat** : [TwChat:chats-2026-12/raz_test.json.gz]" in msg
+
+    # 4. /api/jobs returns chat_gh_url and /api/rattrapage/orphans filters active/failed/download files
+    zawa_dir = tmp_path / "replay" / "Zawa_Prod"
+    zawa_dir.mkdir(parents=True, exist_ok=True)
+    active_ts = zawa_dir / "live_seg1.ts"
+    active_ts.write_bytes(b"ts")
+    active_ts2 = zawa_dir / "live_other.ts"
+    active_ts2.write_bytes(b"ts2")
+    failed_mp4 = zawa_dir / "failed_vod.mp4"
+    failed_mp4.write_bytes(b"mp4")
+    dl_frag = zawa_dir / "vod_dl.f123.mp4"
+    dl_frag.write_bytes(b"frag")
+    real_orphan = zawa_dir / "real_orphan.mp4"
+    real_orphan.write_bytes(b"orphan")
+
+    db.upsert_live_status(
+        "Zawa_Prod",
+        is_live=True,
+        phase="recording",
+        active_files_json=json.dumps([str(active_ts)]),
+    )
+    db.enqueue({
+        "streamer": "Zawa_Prod",
+        "raw_title": "FailedVOD",
+        "date_str": "20-12-2026",
+        "opt_file": str(failed_mp4),
+        "state": "failed",
+    })
+    db.enqueue({
+        "streamer": "Zawa_Prod",
+        "raw_title": "DLVOD",
+        "date_str": "20-12-2026",
+        "opt_file": str(zawa_dir / "vod_dl.mp4"),
+        "state": "pending_download",
+    })
+
+    monkeypatch.delenv("WEB_ADMIN_PASSWORD", raising=False)
+    app = create_app(config_path=cfg_path, env_path=env_path)
+    client = TestClient(app)
+
+    jobs_resp = client.get("/api/jobs").json()["jobs"]
+    raz_job = next(j for j in jobs_resp if j["job_id"] == cj["job_id"])
+    assert raz_job["chat_gh_url"] == (
+        "https://github.com/SquircleUnderscore/twitch-chats/releases/download/"
+        "chats-2026-12/raz_test.json.gz"
+    )
+
+    orphans = client.get("/api/rattrapage/orphans").json()["orphans"]
+    orphan_names = [o["filename"] for o in orphans]
+    assert orphan_names == ["real_orphan.mp4"]
+
+    # Streamer visibility toggle via API
+    assert client.put(
+        "/api/streamers/Zawa_Prod",
+        json={"include_in_general_playlist": False, "include_in_description": False},
+    ).status_code == 200
+    st_list = {s["name"]: s for s in client.get("/api/streamers").json()["streamers"]}
+    assert st_list["Zawa_Prod"]["include_in_general_playlist"] is False
+    assert st_list["Zawa_Prod"]["include_in_description"] is False
+
+    # 5. capture.py uses --stream-segmented-duration and dropped deprecated flags
+    capture_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "twitch_dvr", "capture.py")
+    with open(capture_path, "r", encoding="utf-8") as cf:
+        capture_src = cf.read()
+    assert "--stream-segmented-duration" in capture_src
+    assert "--twitch-disable-ads" not in capture_src
+    assert "--hls-duration" not in capture_src

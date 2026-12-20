@@ -18,8 +18,8 @@ class DiscordNotifier:
         self._lock = threading.Lock()
         self._last_sent = {}
 
-    def build_payload(self, streamer, natural_message, error_detail=None):
-        prefix = f"<@{self.user_id}> " if self.user_id else ""
+    def build_payload(self, streamer, natural_message, error_detail=None, ping=True):
+        prefix = f"<@{self.user_id}> " if (ping and self.user_id) else ""
         context = f"[{streamer}] " if streamer else ""
         body = f"{prefix}{context}{natural_message}".strip()
 
@@ -36,13 +36,13 @@ class DiscordNotifier:
             body = body[: MAX_DISCORD_CONTENT_LEN - 3] + "..."
 
         payload = {"content": body}
-        if self.user_id:
+        if ping and self.user_id:
             payload["allowed_mentions"] = {"users": [self.user_id]}
         else:
             payload["allowed_mentions"] = {"parse": []}
         return payload
 
-    def notify_error(self, category, streamer, natural_message, error_detail=None, cooldown_seconds=1800):
+    def notify_error(self, category, streamer, natural_message, error_detail=None, cooldown_seconds=1800, ping=True):
         if not self.webhook_url:
             return False
 
@@ -54,7 +54,7 @@ class DiscordNotifier:
                 return False
             self._last_sent[key] = now
 
-        payload = self.build_payload(streamer, natural_message, error_detail)
+        payload = self.build_payload(streamer, natural_message, error_detail, ping=ping)
         data = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",

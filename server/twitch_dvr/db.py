@@ -101,6 +101,7 @@ class DVRDatabase:
                     ad_breaks INTEGER NOT NULL DEFAULT 0,
                     ad_paused_seconds REAL NOT NULL DEFAULT 0.0,
                     grace_until REAL NOT NULL DEFAULT 0.0,
+                    active_files_json TEXT NOT NULL DEFAULT '[]',
                     updated_at REAL NOT NULL DEFAULT 0.0
                 );
 
@@ -124,6 +125,14 @@ class DVRDatabase:
                 );
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(live_status)").fetchall()
+            }
+            if "active_files_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE live_status ADD COLUMN active_files_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     def _row_to_job(self, row):
         payload = {}
@@ -384,6 +393,7 @@ class DVRDatabase:
                 "ad_breaks": 0,
                 "ad_paused_seconds": 0.0,
                 "grace_until": 0.0,
+                "active_files_json": "[]",
                 "updated_at": now,
             }
             for k, v in fields.items():
@@ -395,8 +405,8 @@ class DVRDatabase:
                 INSERT INTO live_status (
                     streamer, is_live, title, game_name, phase, segment_index,
                     recording_bytes, recording_seconds, ad_breaks, ad_paused_seconds,
-                    grace_until, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    grace_until, active_files_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(streamer) DO UPDATE SET
                     is_live=excluded.is_live,
                     title=excluded.title,
@@ -408,6 +418,7 @@ class DVRDatabase:
                     ad_breaks=excluded.ad_breaks,
                     ad_paused_seconds=excluded.ad_paused_seconds,
                     grace_until=excluded.grace_until,
+                    active_files_json=excluded.active_files_json,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -422,6 +433,7 @@ class DVRDatabase:
                     int(cur["ad_breaks"] or 0),
                     float(cur["ad_paused_seconds"] or 0.0),
                     float(cur["grace_until"] or 0.0),
+                    str(cur.get("active_files_json") or "[]"),
                     now,
                 ),
             )
@@ -433,6 +445,11 @@ class DVRDatabase:
             for r in rows:
                 d = dict(r)
                 d["is_live"] = bool(d["is_live"])
+                try:
+                    af = json.loads(d.get("active_files_json") or "[]")
+                    d["active_files"] = af if isinstance(af, list) else []
+                except Exception:
+                    d["active_files"] = []
                 out[d["streamer"]] = d
             return out
 

@@ -48,6 +48,8 @@ def _normalize_config(cfg):
 
     for _streamer, scfg in cfg.get("streamers", {}).items():
         scfg.setdefault("enabled", True)
+        scfg.setdefault("include_in_general_playlist", True)
+        scfg.setdefault("include_in_description", True)
         base_image = scfg.get("base_image", "")
         if base_image and not os.path.isabs(base_image):
             scfg["base_image_path"] = os.path.join(backgrounds_dir, base_image)

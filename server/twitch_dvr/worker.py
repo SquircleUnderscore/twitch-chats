@@ -259,6 +259,8 @@ def _handle_download(job, cfg, db, notifier):
     ]
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
     out_tail = []
+    job["opt_file"] = opt_file
+    job["thumb_file"] = thumb_file
     _update_job_progress(db, job, 0, "Téléchargement yt-dlp 0%", last_push, force=True)
 
     try:
@@ -730,7 +732,7 @@ def _handle_upload(job, cfg, db, notifier):
     if scfg.get("playlist_id"):
         cmd_upload.extend(["-playlistID", scfg["playlist_id"]])
         playlist_count += 1
-    if cfg.get("general_playlist_id"):
+    if cfg.get("general_playlist_id") and scfg.get("include_in_general_playlist", True):
         cmd_upload.extend(["-playlistID", cfg["general_playlist_id"]])
         playlist_count += 1
     use_thumb = bool(has_thumbnail and os.path.exists(thumb_file))
@@ -890,21 +892,28 @@ def _handle_copyright_check(job, cfg, db, notifier):
         job["gofile_url"] = gf_url
 
         links_lines = [
-            f"YouTube (bloqué) : https://youtu.be/{video_id}",
-            f"Buzzheavier : {bh_url or 'échec'}",
-            f"Gofile : {gf_url or 'échec'}",
+            f"**YouTubeBlocked** : https://youtu.be/{video_id}",
+            f"**Buzzheavier** : {bh_url or 'échec'}",
+            f"**Gofile** : {gf_url or 'échec'}",
         ]
         if chat_gh_ref:
-            links_lines.append(f"Chat : [TwChat:{chat_gh_ref}]")
+            links_lines.append(f"**Chat** : [TwChat:{chat_gh_ref}]")
 
         if bh_url or gf_url:
+            job["mirrored_at"] = time.time()
             msg = (
-                f"La VOD « {raw_title} » a été bloquée sur YouTube ({reason}). "
-                f"J'ai envoyé une copie miroir automatiquement pour ne pas la perdre :\n"
+                f"La VOD « {raw_title} » a été bloquée sur YouTube ({reason}).\n"
                 + "\n".join(links_lines)
             )
             detail = json.dumps(mirrors["errors"], ensure_ascii=False) if mirrors["errors"] else None
-            notifier.notify_error("yt_copyright_mirrored", streamer, msg, error_detail=detail, cooldown_seconds=0)
+            notifier.notify_error(
+                "yt_copyright_mirrored",
+                streamer,
+                msg,
+                error_detail=detail,
+                cooldown_seconds=0,
+                ping=False,
+            )
             _safe_remove(opt_file)
             db.mark_done(job)
         else:
@@ -957,6 +966,7 @@ def _handle_force_mirror(job, cfg, db, notifier):
     job["buzzheavier_url"] = mirrors["buzzheavier"]
     job["gofile_url"] = mirrors["gofile"]
     if mirrors["buzzheavier"] or mirrors["gofile"]:
+        job["mirrored_at"] = time.time()
         _safe_remove(opt_file)
         db.mark_done(job)
     else:

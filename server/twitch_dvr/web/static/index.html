@@ -230,6 +230,7 @@
                     <div class="progress progress-sm mt-2">
                       <div class="progress-bar" id="kpi-disk-bar" style="width: 0%"></div>
                     </div>
+                    <div class="text-secondary small mt-1" id="kpi-disk-detail">—</div>
                   </div>
                 </div>
               </div>
@@ -363,6 +364,12 @@
                       <button class="btn btn-sm btn-outline-secondary" onclick="loadOrphans()">Scanner</button>
                     </div>
                   </div>
+                  <div class="card-body py-2 border-bottom">
+                    <div class="text-secondary small">
+                      Un fichier <strong>orphelin</strong> est une vidéo restée dans <code>data/replay/</code> qui n'est liée à aucun live en cours ni à aucun job actif ou en échec.
+                      Le bouton <strong>Injecter en file</strong> l'ajoute à l'onglet <em>File &amp; Historique</em> pour lancer automatiquement la conversion FFmpeg, la miniature, le chat (si présent) et l'upload YouTube.
+                    </div>
+                  </div>
                   <div class="table-responsive">
                     <table class="table table-vcenter card-table">
                       <thead>
@@ -447,6 +454,26 @@
                   </div>
                   <div class="card-footer d-flex justify-content-end">
                     <button class="btn btn-primary" onclick="saveSettings()">Enregistrer les paramètres</button>
+                  </div>
+                </div>
+
+                <div class="card mt-3">
+                  <div class="card-header">
+                    <h3 class="card-title">Visibilité des streamers <span class="text-secondary small fw-normal">(Playlist générale &amp; Descriptions)</span></h3>
+                  </div>
+                  <div class="table-responsive">
+                    <table class="table table-vcenter card-table">
+                      <thead>
+                        <tr>
+                          <th>Streamer</th>
+                          <th class="text-center">Playlist générale</th>
+                          <th class="text-center">Description des lives</th>
+                        </tr>
+                      </thead>
+                      <tbody id="settings-streamers-body">
+                        <tr><td colspan="3" class="text-secondary">Chargement...</td></tr>
+                      </tbody>
+                    </table>
                   </div>
                 </div>
               </div>
@@ -539,6 +566,14 @@
           <div class="mb-2 form-check">
             <input type="checkbox" id="sm-enabled" class="form-check-input" checked />
             <label class="form-check-label" for="sm-enabled">Actif (surveillé par le DVR)</label>
+          </div>
+          <div class="mb-2 form-check">
+            <input type="checkbox" id="sm-in-general" class="form-check-input" checked />
+            <label class="form-check-label" for="sm-in-general">Ajouter dans la playlist générale</label>
+          </div>
+          <div class="mb-2 form-check">
+            <input type="checkbox" id="sm-in-desc" class="form-check-input" checked />
+            <label class="form-check-label" for="sm-in-desc">Afficher la playlist dans la description des lives</label>
           </div>
           <div class="mb-2 form-check" id="sm-white-wrap">
             <input type="checkbox" id="sm-white-bg" class="form-check-input" />
