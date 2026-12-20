@@ -5,6 +5,7 @@ import io
 import os
 import re
 import secrets
+import threading
 import time
 from typing import Optional
 import urllib.parse
@@ -27,6 +28,7 @@ from twitch_dvr.mirrors import check_youtube_oauth_health
 from twitch_dvr.notify import DiscordNotifier
 from twitch_dvr.thumbnail import generate_preview_thumbnail
 from twitch_dvr.utils import _safe_remove, get_disk_stats, sanitize_filename
+from twitch_dvr.youtube_import import import_youtube_catalog
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
@@ -59,6 +61,7 @@ class StreamerCreate(BaseModel):
     enabled: bool = True
     include_in_general_playlist: bool = True
     include_in_description: bool = True
+    include_in_public_site: bool = True
     create_white_bg: bool = False
 
 
@@ -69,6 +72,12 @@ class StreamerUpdate(BaseModel):
     enabled: Optional[bool] = None
     include_in_general_playlist: Optional[bool] = None
     include_in_description: Optional[bool] = None
+    include_in_public_site: Optional[bool] = None
+
+
+class CatalogMirrorsUpdate(BaseModel):
+    buzzheavier_url: Optional[str] = None
+    gofile_url: Optional[str] = None
 
 
 class PreviewRequest(BaseModel):
@@ -282,6 +291,9 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 "enabled": bool(scfg.get("enabled", True)),
                 "include_in_general_playlist": bool(scfg.get("include_in_general_playlist", True)),
                 "include_in_description": bool(scfg.get("include_in_description", True)),
+                "include_in_public_site": bool(
+                    scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True))
+                ),
                 "base_image": bg_file,
                 "has_background": bool(bg_path and os.path.exists(bg_path)),
                 "background_url": f"/api/backgrounds/{bg_file}" if bg_file else None,
@@ -327,6 +339,7 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 "enabled": bool(body.enabled),
                 "include_in_general_playlist": bool(body.include_in_general_playlist),
                 "include_in_description": bool(body.include_in_description),
+                "include_in_public_site": bool(body.include_in_public_site),
             }
 
         config_store.update(_mutate)
@@ -354,8 +367,12 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 sc["include_in_general_playlist"] = bool(body.include_in_general_playlist)
             if body.include_in_description is not None:
                 sc["include_in_description"] = bool(body.include_in_description)
+            if body.include_in_public_site is not None:
+                sc["include_in_public_site"] = bool(body.include_in_public_site)
 
         config_store.update(_mutate)
+        if body.include_in_public_site is False:
+            db.delete_vods_by_streamers([name])
         return {"status": "updated", "name": name}
 
     @app.post("/api/streamers/{name}/background")
@@ -667,6 +684,114 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
             "recorder": _tail_file(rec_log, max_lines=lines, level_filter=level),
             "mirrors": _tail_file(mir_log, max_lines=100),
         }
+
+    # --- Public Catalog Import & Visitor Requests ---
+
+    _import_lock = threading.Lock()
+    _import_state = {
+        "running": False,
+        "message": "",
+        "last_started_at": None,
+        "last_finished_at": None,
+        "last_result": None,
+        "last_error": "",
+    }
+
+    def _excluded_public_streamers(c):
+        return {
+            name.lower()
+            for name, sc in c.get("streamers", {}).items()
+            if not sc.get("include_in_public_site", sc.get("include_in_general_playlist", True))
+        }
+
+    @app.post("/api/catalog/import")
+    def start_catalog_import(_auth: bool = Depends(require_auth)):
+        with _import_lock:
+            if _import_state["running"]:
+                return {"status": "already_running", "state": dict(_import_state)}
+            _import_state["running"] = True
+            _import_state["message"] = "Démarrage de la synchronisation..."
+            _import_state["last_started_at"] = time.time()
+            _import_state["last_error"] = ""
+
+        def _worker():
+            try:
+                c = _get_cfg()
+                res = import_youtube_catalog(
+                    c,
+                    db,
+                    progress_cb=lambda msg: _import_state.__setitem__("message", str(msg)),
+                )
+                with _import_lock:
+                    _import_state["last_result"] = res
+                    _import_state["last_finished_at"] = time.time()
+                    _import_state["message"] = "Synchronisation terminée."
+                    _import_state["running"] = False
+            except Exception as e:
+                with _import_lock:
+                    _import_state["last_error"] = str(e)
+                    _import_state["last_finished_at"] = time.time()
+                    _import_state["message"] = "Échec de la synchronisation."
+                    _import_state["running"] = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"status": "started", "state": dict(_import_state)}
+
+    @app.get("/api/catalog/import/status")
+    def catalog_import_status(_auth: bool = Depends(require_auth)):
+        c = _get_cfg()
+        with _import_lock:
+            snapshot = dict(_import_state)
+        snapshot["catalog_stats"] = db.get_catalog_stats(
+            excluded_streamers=_excluded_public_streamers(c)
+        )
+        return snapshot
+
+    @app.put("/api/catalog/{yt_video_id}/mirrors")
+    def update_catalog_mirrors(
+        yt_video_id: str,
+        body: CatalogMirrorsUpdate,
+        _auth: bool = Depends(require_auth),
+    ):
+        bh = body.buzzheavier_url.strip() if body.buzzheavier_url is not None else None
+        gf = body.gofile_url.strip() if body.gofile_url is not None else None
+        for label, val in (("Buzzheavier", bh), ("Gofile", gf)):
+            if val and not (val.startswith("https://") or val.startswith("http://")):
+                raise HTTPException(status_code=400, detail=f"URL {label} invalide")
+        mirrored_at = time.time() if (bh or gf) else None
+        updated = db.update_vod_mirrors(
+            yt_video_id,
+            buzzheavier_url=bh,
+            gofile_url=gf,
+            mirrored_at=mirrored_at,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="VOD introuvable dans le catalogue")
+        return {"status": "updated", "vod": updated}
+
+    @app.get("/api/requests")
+    def list_requests(
+        status_filter: Optional[str] = Query(default=None, alias="status"),
+        limit: int = Query(default=100, ge=1, le=500),
+        _auth: bool = Depends(require_auth),
+    ):
+        items = db.list_vod_requests(status=status_filter, limit=limit)
+        open_count = len(db.get_open_request_video_ids())
+        return {"requests": items, "open_count": open_count}
+
+    @app.post("/api/requests/{req_id}/resolve")
+    def resolve_request(req_id: int, _auth: bool = Depends(require_auth)):
+        row = db.resolve_vod_request(req_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Demande introuvable")
+        return {"status": "resolved", "request": row}
+
+    @app.delete("/api/requests/{req_id}")
+    def delete_request(req_id: int, _auth: bool = Depends(require_auth)):
+        ok = db.delete_vod_request(req_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Demande introuvable")
+        return {"status": "deleted", "id": req_id}
 
     return app
 

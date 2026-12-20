@@ -47,8 +47,16 @@ from twitch_dvr.utils import (
     sanitize_youtube_text,
     unescape_irc_tag,
 )
+from twitch_dvr.public.app import create_public_app
 from twitch_dvr.web.app import create_app
 from twitch_dvr.worker import _handle_copyright_check, _handle_remux, classify_youtube_error
+from twitch_dvr.youtube_import import (
+    evaluate_video_block_status,
+    extract_chat_gh_ref,
+    import_youtube_catalog,
+    parse_iso8601_duration,
+    parse_youtube_title_metadata,
+)
 
 
 class FakeNotifier:
@@ -779,3 +787,278 @@ def test_isolation_discord_formatting_orphans_and_streamlink_flags(tmp_path, mon
     assert "--stream-segmented-duration" in capture_src
     assert "--twitch-disable-ads" not in capture_src
     assert "--hls-duration" not in capture_src
+
+
+def test_youtube_import_parsers_and_catalog_merge(tmp_path, monkeypatch):
+    # Pure helper parsers
+    assert parse_iso8601_duration("PT3H42M10S") == 3 * 3600 + 42 * 60 + 10
+    assert parse_iso8601_duration("P1DT2M") == 86400 + 120
+    assert parse_iso8601_duration("") == 0
+
+    title, streamer, date_str = parse_youtube_title_metadata(
+        "Super Live React | Zawa_Prod (19-12-2026)",
+        published_at_iso="2026-12-19T23:00:00Z",
+        known_streamers=["Zawa_Prod", "maobigschlong"],
+    )
+    assert title == "Super Live React"
+    assert streamer == "Zawa_Prod"
+    assert date_str == "19-12-2026"
+
+    t2, s2, d2 = parse_youtube_title_metadata(
+        "Ancien Live Sans Pipe",
+        published_at_iso="2025-04-02T10:00:00Z",
+        description="info\n02-04-2025\nzawa_prod\n[TwChat:chats-2025-04/zawa.json.gz]",
+        known_streamers=["Zawa_Prod"],
+    )
+    assert t2 == "Ancien Live Sans Pipe"
+    assert s2 == "Zawa_Prod"
+    assert d2 == "02-04-2025"
+    assert extract_chat_gh_ref("blabla [TwChat:chats-2025-04/zawa.json.gz]") == "chats-2025-04/zawa.json.gz"
+
+    blocked, reason = evaluate_video_block_status(
+        {"status": {"uploadStatus": "processed"}, "contentDetails": {"regionRestriction": {"blocked": ["FR", "US"]}}},
+        block_countries=("FR",),
+    )
+    assert blocked is True and "FR" in reason
+    ok_blk, _ = evaluate_video_block_status(
+        {"status": {"uploadStatus": "processed"}, "contentDetails": {}},
+        block_countries=("FR",),
+    )
+    assert ok_blk is False
+
+    # Full importer test with mocked API
+    cfg_path, env_path, root_dir = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+    cfg["general_playlist_id"] = "PLGEN"
+    cfg["streamers"]["Zawa_Prod"]["playlist_id"] = "PLZAWA"
+    cfg["streamers"]["Zawa_Prod"]["include_in_public_site"] = True
+    cfg["streamers"]["missing_pl"] = {
+        "playlist_id": "PL404",
+        "base_image": "zawa.jpg",
+        "text_color": "white",
+        "enabled": True,
+        "include_in_public_site": True,
+    }
+    cfg["streamers"]["maobigschlong"]["include_in_public_site"] = False
+    save_config(cfg, cfg_path)
+    cfg = load_config(cfg_path)
+
+    db = DVRDatabase(str(root_dir))
+    # Pre-seed an existing DVR mirror link that MUST be preserved by youtube_import
+    db.upsert_vod_catalog({
+        "yt_video_id": "vid_blk",
+        "streamer": "Zawa_Prod",
+        "title": "Blocked Live",
+        "source": "dvr",
+        "is_blocked": True,
+        "buzzheavier_url": "https://buzzheavier.com/keepme",
+        "gofile_url": "https://gofile.io/d/keepme",
+        "mirrored_at": time.time() - 86400,
+    })
+
+    def fake_yt_api_get(url, secrets_path, token_path):
+        if "playlistId=PL404" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b"missing"))
+        if "playlistId=PLZAWA" in url:
+            return {
+                "items": [
+                    {"contentDetails": {"videoId": "vid_ok"}, "status": {"privacyStatus": "unlisted"}},
+                    {"contentDetails": {"videoId": "vid_blk"}, "status": {"privacyStatus": "unlisted"}},
+                ]
+            }
+        if "playlistId=PLGEN" in url:
+            return {
+                "items": [
+                    {"contentDetails": {"videoId": "vid_ok"}, "status": {"privacyStatus": "unlisted"}},
+                    {"contentDetails": {"videoId": "vid_mao"}, "status": {"privacyStatus": "unlisted"}},
+                ]
+            }
+        if "/youtube/v3/videos" in url:
+            return {
+                "items": [
+                    {
+                        "id": "vid_ok",
+                        "snippet": {
+                            "title": "Chill Soiree Mario | Zawa_Prod (10-12-2026)",
+                            "description": "hello [TwChat:chats-2026-12/ok.json.gz]",
+                            "publishedAt": "2026-12-10T22:00:00Z",
+                            "thumbnails": {"high": {"url": "https://i.ytimg.com/vi/vid_ok/hqdefault.jpg"}},
+                        },
+                        "contentDetails": {"duration": "PT2H00M00S"},
+                        "status": {"privacyStatus": "unlisted", "uploadStatus": "processed"},
+                    },
+                    {
+                        "id": "vid_blk",
+                        "snippet": {
+                            "title": "Blocked Live | Zawa_Prod (12-12-2026)",
+                            "description": "desc",
+                            "publishedAt": "2026-12-12T22:00:00Z",
+                            "thumbnails": {"maxres": {"url": "https://i.ytimg.com/vi/vid_blk/maxresdefault.jpg"}},
+                        },
+                        "contentDetails": {
+                            "duration": "PT4H00M00S",
+                            "regionRestriction": {"blocked": ["FR", "BE"]},
+                        },
+                        "status": {"privacyStatus": "unlisted", "uploadStatus": "processed"},
+                    },
+                    {
+                        "id": "vid_mao",
+                        "snippet": {
+                            "title": "Secret Stream | maobigschlong (15-12-2026)",
+                            "description": "desc",
+                            "publishedAt": "2026-12-15T22:00:00Z",
+                            "thumbnails": {},
+                        },
+                        "contentDetails": {"duration": "PT1H00M00S"},
+                        "status": {"privacyStatus": "unlisted", "uploadStatus": "processed"},
+                    },
+                ]
+            }
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("twitch_dvr.youtube_import._yt_api_get", fake_yt_api_get)
+    summary = import_youtube_catalog(cfg, db)
+    assert summary["imported"] == 2
+    assert summary["skipped_excluded"] == 1
+    assert summary["playlists_ok"] == 2
+    assert len(summary["playlists_failed"]) == 1
+    assert summary["quota_units"] == 3
+
+    assert db.get_vod("vid_mao") is None
+    blk = db.get_vod("vid_blk")
+    assert blk is not None
+    assert blk["buzzheavier_url"] == "https://buzzheavier.com/keepme"
+    assert blk["gofile_url"] == "https://gofile.io/d/keepme"
+    assert blk["duration_seconds"] == 14400
+    assert blk["is_blocked"] is True
+    assert db.get_today_quota_summary()["used_units"] == 3
+
+
+def test_public_app_filters_isolation_requests_and_admin_sync(tmp_path, monkeypatch):
+    cfg_path, env_path, root_dir = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+    cfg["streamers"]["Zawa_Prod"]["include_in_public_site"] = True
+    cfg["streamers"]["maobigschlong"]["include_in_public_site"] = False
+    save_config(cfg, cfg_path)
+
+    db = DVRDatabase(str(root_dir))
+    now = time.time()
+    db.upsert_vod_catalog({
+        "yt_video_id": "pub_1",
+        "streamer": "Zawa_Prod",
+        "title": "Mario Kart Tournoi",
+        "date_str": "15-12-2026",
+        "published_at": now - 1000,
+        "duration_seconds": 3600,
+        "is_blocked": False,
+        "chat_gh_ref": "chats-2026-12/zawa_1.json.gz",
+    })
+    db.upsert_vod_catalog({
+        "yt_video_id": "pub_2",
+        "streamer": "Zawa_Prod",
+        "title": "Soiree Musique Bloquee",
+        "date_str": "10-05-2025",
+        "published_at": now - 86400 * 500,
+        "duration_seconds": 7200,
+        "is_blocked": True,
+        "block_reason": "Bloque dans FR",
+        "buzzheavier_url": "https://buzzheavier.com/abc",
+        "mirrored_at": now - 86400 * 2,
+    })
+    db.upsert_vod_catalog({
+        "yt_video_id": "priv_mao",
+        "streamer": "maobigschlong",
+        "title": "Cache Public",
+        "date_str": "16-12-2026",
+        "published_at": now - 500,
+        "duration_seconds": 1800,
+        "is_blocked": False,
+    })
+
+    fake_notifier = FakeNotifier()
+    pub_app = create_public_app(config_path=cfg_path, env_path=env_path, notifier=fake_notifier)
+    pub_client = TestClient(pub_app)
+
+    meta = pub_client.get("/api/public/meta").json()
+    assert meta["total_vods"] == 2
+    assert meta["blocked_vods"] == 1
+    assert all(s["name"] != "maobigschlong" for s in meta["streamers"])
+    assert "2026" in meta["available_years"] and "2025" in meta["available_years"]
+
+    # Explicit query for hidden streamer returns empty list
+    assert pub_client.get("/api/public/vods?streamer=maobigschlong").json()["total"] == 0
+
+    # Multi-word search & chat URL
+    search_res = pub_client.get("/api/public/vods?q=mario+tournoi").json()
+    assert search_res["total"] == 1
+    item = search_res["items"][0]
+    assert item["yt_video_id"] == "pub_1"
+    assert "releases/download/chats-2026-12/zawa_1.json.gz" in item["chat_gh_url"]
+
+    # Status / year / sort filters
+    assert pub_client.get("/api/public/vods?status=blocked").json()["items"][0]["yt_video_id"] == "pub_2"
+    assert pub_client.get("/api/public/vods?year=2025").json()["items"][0]["yt_video_id"] == "pub_2"
+    assert pub_client.get("/api/public/vods?sort=longest").json()["items"][0]["yt_video_id"] == "pub_2"
+    assert pub_client.get("/api/public/vods?sort=oldest").json()["items"][0]["yt_video_id"] == "pub_2"
+
+    # Mirror countdown present
+    blk_item = pub_client.get("/api/public/vods?status=blocked").json()["items"][0]
+    assert blk_item["buzzheavier_days_left"] > 50
+
+    # Requests: hidden & unknown -> 404
+    assert pub_client.post("/api/public/request", json={"yt_video_id": "priv_mao"}).status_code == 404
+    assert pub_client.post("/api/public/request", json={"yt_video_id": "does_not_exist"}).status_code == 404
+
+    # Valid request creates row and triggers Discord ping=True
+    r1 = pub_client.post(
+        "/api/public/request",
+        json={"yt_video_id": "pub_2", "reason": "mirror_expired", "message": "Lien mort merci"},
+        headers={"X-Forwarded-For": "10.0.0.5"},
+    )
+    assert r1.status_code == 200 and r1.json()["status"] == "ok"
+    assert len(fake_notifier.events) == 1
+    assert fake_notifier.events[0][0] == "public_vod_request"
+    assert fake_notifier.events[0][4] is True  # ping=True
+
+    # Dedup repeat request for same video
+    r_dup = pub_client.post(
+        "/api/public/request",
+        json={"yt_video_id": "pub_2", "reason": "mirror_expired"},
+        headers={"X-Forwarded-For": "10.0.0.6"},
+    )
+    assert r_dup.status_code == 200 and r_dup.json()["status"] == "already_requested"
+
+    # Per-IP rate limit (3 per hour max)
+    db.upsert_vod_catalog({"yt_video_id": "pub_3", "streamer": "Zawa_Prod", "title": "V3", "published_at": now})
+    db.upsert_vod_catalog({"yt_video_id": "pub_4", "streamer": "Zawa_Prod", "title": "V4", "published_at": now})
+    db.upsert_vod_catalog({"yt_video_id": "pub_5", "streamer": "Zawa_Prod", "title": "V5", "published_at": now})
+    assert pub_client.post("/api/public/request", json={"yt_video_id": "pub_3"}, headers={"X-Forwarded-For": "10.0.0.5"}).status_code == 200
+    assert pub_client.post("/api/public/request", json={"yt_video_id": "pub_4"}, headers={"X-Forwarded-For": "10.0.0.5"}).status_code == 200
+    assert pub_client.post("/api/public/request", json={"yt_video_id": "pub_5"}, headers={"X-Forwarded-For": "10.0.0.5"}).status_code == 429
+
+    # Admin API integration
+    monkeypatch.delenv("WEB_ADMIN_PASSWORD", raising=False)
+    admin_app = create_app(config_path=cfg_path, env_path=env_path)
+    admin_client = TestClient(admin_app)
+
+    reqs = admin_client.get("/api/requests?status=open").json()
+    assert reqs["open_count"] == 3
+    req_id = next(r["id"] for r in reqs["requests"] if r["yt_video_id"] == "pub_2")
+
+    # Update mirrors manually
+    upd = admin_client.put(
+        "/api/catalog/pub_2/mirrors",
+        json={"buzzheavier_url": "https://buzzheavier.com/newlink", "gofile_url": "https://gofile.io/d/newgf"},
+    )
+    assert upd.status_code == 200
+    assert db.get_vod("pub_2")["buzzheavier_url"] == "https://buzzheavier.com/newlink"
+
+    # Resolve request
+    assert admin_client.post(f"/api/requests/{req_id}/resolve").status_code == 200
+    assert admin_client.get("/api/requests?status=open").json()["open_count"] == 2
+
+    # include_in_public_site toggle persists and removes streamer from catalog when disabled
+    assert admin_client.put("/api/streamers/Zawa_Prod", json={"include_in_public_site": False}).status_code == 200
+    assert db.get_vod("pub_1") is None
+    st_map = {s["name"]: s for s in admin_client.get("/api/streamers").json()["streamers"]}
+    assert st_map["Zawa_Prod"]["include_in_public_site"] is False

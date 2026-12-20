@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="fr" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VOD Archive</title>
+  <meta name="description" content="Archive des rediffusions Twitch avec recherche, filtres et liens miroirs." />
+  <link rel="stylesheet" href="/static/vendor/pico.min.css" />
+  <link rel="stylesheet" href="/static/public.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a href="/" class="brand" id="brand-reset">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
+        </span>
+        <span class="brand-text">VOD Archive</span>
+        <span class="live-pill hidden" id="header-live-pill">
+          <span class="live-dot"></span>
+          <span id="header-live-count">0 live</span>
+        </span>
+      </a>
+
+      <div class="header-actions">
+        <a id="general-playlist-link" href="#" target="_blank" rel="noopener" class="ghost-link hidden">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/></svg>
+          <span class="hide-xs">Playlist</span>
+        </a>
+        <a id="chat-repo-link" href="#" target="_blank" rel="noopener" class="ghost-link hidden">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="hide-xs">Script Chat</span>
+        </a>
+        <button type="button" id="theme-toggle" class="icon-btn" title="Basculer thème clair / sombre" aria-label="Basculer thème"></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-container">
+    <!-- Optional Live Now strip -->
+    <section id="live-strip" class="live-strip hidden" aria-label="En direct sur Twitch">
+      <div class="live-strip-label">
+        <span class="live-dot"></span>
+        <span>En direct</span>
+      </div>
+      <div id="live-strip-items" class="live-strip-items"></div>
+    </section>
+
+    <!-- Search & Filters -->
+    <section class="toolbar" aria-label="Recherche et filtres">
+      <div class="search-wrap">
+        <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input
+          type="search"
+          id="search-input"
+          class="search-input"
+          placeholder="Rechercher un titre, un jeu, un streamer, une date..."
+          autocomplete="off"
+        />
+        <kbd class="search-kbd hide-xs">/</kbd>
+        <button type="button" id="search-clear" class="search-clear hidden" aria-label="Effacer la recherche">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+
+      <div id="streamer-chips" class="chip-row" role="tablist" aria-label="Filtrer par streamer"></div>
+
+      <div class="controls-row">
+        <div class="select-group">
+          <select id="filter-status" class="compact-select" aria-label="Filtrer par disponibilité">
+            <option value="all">Toutes les VODs</option>
+            <option value="available">Disponibles YouTube</option>
+            <option value="blocked">Bloquées / Miroirs</option>
+            <option value="with_chat">Avec archive chat</option>
+          </select>
+
+          <select id="filter-year" class="compact-select" aria-label="Filtrer par année">
+            <option value="">Toutes années</option>
+          </select>
+
+          <select id="filter-sort" class="compact-select" aria-label="Trier par">
+            <option value="newest">Plus récentes</option>
+            <option value="oldest">Plus anciennes</option>
+            <option value="longest">Plus longues</option>
+          </select>
+        </div>
+
+        <div class="controls-right">
+          <span id="results-count" class="results-count">—</span>
+          <div class="view-toggle" role="group" aria-label="Mode d'affichage">
+            <button type="button" id="view-grid-btn" class="view-btn active" title="Vue grille" aria-label="Vue grille">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
+            </button>
+            <button type="button" id="view-list-btn" class="view-btn" title="Vue liste" aria-label="Vue liste">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Results -->
+    <section id="vods-container" class="vod-grid" aria-live="polite"></section>
+
+    <div id="empty-state" class="empty-state hidden">
+      <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <h3>Aucune VOD trouvée</h3>
+      <p>Essaie un autre mot-clé ou réinitialise les filtres.</p>
+      <button type="button" id="reset-filters-btn" class="btn-secondary">Réinitialiser les filtres</button>
+    </div>
+
+    <!-- Pagination -->
+    <nav id="pagination" class="pagination hidden" aria-label="Pagination">
+      <button type="button" id="page-prev" class="btn-secondary">Précédent</button>
+      <span id="page-info" class="page-info">Page 1 / 1</span>
+      <button type="button" id="page-next" class="btn-secondary">Suivant</button>
+    </nav>
+  </main>
+
+  <!-- Request Modal -->
+  <dialog id="request-dialog" class="req-dialog">
+    <article>
+      <header class="req-dialog-header">
+        <div>
+          <h3>Demander une VOD</h3>
+          <p id="req-vod-meta" class="req-vod-meta"></p>
+        </div>
+        <button type="button" class="icon-btn-sm" id="req-close-btn" aria-label="Fermer">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </header>
+      <form id="request-form">
+        <input type="hidden" id="req-video-id" />
+        <label for="req-reason">
+          Motif
+          <select id="req-reason" required>
+            <option value="blocked_no_mirror">VOD bloquée sans miroir actif</option>
+            <option value="mirror_expired">Lien Buzzheavier / Gofile expiré</option>
+            <option value="missing_chat">Archive chat manquante</option>
+            <option value="other">Autre problème</option>
+          </select>
+        </label>
+        <label for="req-message">
+          Message (optionnel)
+          <textarea id="req-message" rows="3" maxlength="300" placeholder="Précise si besoin (ex. lien mort, erreur de lecture...)"></textarea>
+        </label>
+        <footer class="req-dialog-footer">
+          <button type="button" class="btn-secondary" id="req-cancel-btn">Annuler</button>
+          <button type="submit" class="btn-primary" id="req-submit-btn">Envoyer la demande</button>
+        </footer>
+      </form>
+    </article>
+  </dialog>
+
+  <div id="toast-area" class="toast-area" aria-live="polite"></div>
+
+  <script src="/static/public.js"></script>
+</body>
+</html>

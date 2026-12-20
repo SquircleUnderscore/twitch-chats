@@ -318,6 +318,7 @@ def _handle_download(job, cfg, db, notifier):
         job["next_retry_at"] = 0.0
         job["last_error"] = ""
         db.save(job)
+        _sync_catalog_safe(db, job, cfg)
         logging.info(f"[{streamer}] Telechargement rattrapage termine ({os.path.basename(opt_file)}).")
         return
 
@@ -375,6 +376,7 @@ def _handle_remux_single(job, raw_file, opt_file, cfg, db, notifier):
         job["next_retry_at"] = 0.0
         job["last_error"] = ""
         db.save(job)
+        _sync_catalog_safe(db, job, cfg)
         logging.info(f"[{streamer}] VOD prete ({os.path.basename(opt_file)}).")
         return
 
@@ -530,6 +532,7 @@ def _handle_remux(job, cfg, db, notifier):
         job["next_retry_at"] = 0.0
         job["last_error"] = ""
         db.save(job)
+        _sync_catalog_safe(db, job, cfg)
         logging.info(
             f"[{streamer}] Concatenation reussie ({len(valid_segments)} segments -> {os.path.basename(opt_file)})."
         )
@@ -573,6 +576,20 @@ def _record_upload_quota(db, streamer, job_id, has_thumb, has_vtt, playlist_coun
         db.record_quota_usage(50 * playlist_count, "playlist_insert", streamer=streamer, job_id=job_id)
 
 
+def _sync_catalog_safe(db, job, cfg):
+    """Best-effort sync of a DVR job into the public vod_catalog table."""
+    if not job or not job.get("yt_video_id"):
+        return
+    streamer = job.get("streamer", "")
+    scfg = (cfg or {}).get("streamers", {}).get(streamer, {})
+    if not scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True)):
+        return
+    try:
+        db.sync_job_to_catalog(job)
+    except Exception as e:
+        logging.warning(f"[{streamer}] Sync catalogue public ignoree : {e}")
+
+
 def _finalize_uploaded_job(job, cfg, db, notifier, yt_video_id, chat_gh_ref,
                            opt_file, thumb_file, chat_file, chat_gz_file):
     streamer = job["streamer"]
@@ -598,6 +615,7 @@ def _finalize_uploaded_job(job, cfg, db, notifier, yt_video_id, chat_gh_ref,
         job["next_retry_at"] = time.time() + delay
         job["last_error"] = ""
         db.save(job)
+        _sync_catalog_safe(db, job, cfg)
         logging.info(
             f"[{streamer}] Verification copyright YouTube programmee dans {delay // 60} min "
             f"(https://youtu.be/{yt_video_id})."
@@ -606,6 +624,7 @@ def _finalize_uploaded_job(job, cfg, db, notifier, yt_video_id, chat_gh_ref,
 
     _safe_remove(opt_file)
     db.mark_done(job)
+    _sync_catalog_safe(db, job, cfg)
 
 
 def _handle_upload(job, cfg, db, notifier):
@@ -865,6 +884,7 @@ def _handle_copyright_check(job, cfg, db, notifier):
     if not opt_file or not os.path.exists(opt_file):
         logging.info(f"[{streamer}] Fichier local deja absent pour check copyright ({video_id}), job termine.")
         db.mark_done(job)
+        _sync_catalog_safe(db, job, cfg)
         return
 
     block_countries = cfg.get("copyright_block_countries", ["FR"])
@@ -881,6 +901,7 @@ def _handle_copyright_check(job, cfg, db, notifier):
         job["copyright_status"] = "ok"
         _safe_remove(opt_file)
         db.mark_done(job)
+        _sync_catalog_safe(db, job, cfg)
         return
 
     if state == "blocked":
@@ -916,6 +937,7 @@ def _handle_copyright_check(job, cfg, db, notifier):
             )
             _safe_remove(opt_file)
             db.mark_done(job)
+            _sync_catalog_safe(db, job, cfg)
         else:
             msg = (
                 f"La VOD « {raw_title} » a été bloquée sur YouTube ({reason}), "
@@ -948,6 +970,7 @@ def _handle_copyright_check(job, cfg, db, notifier):
     job["copyright_status"] = f"timeout ({state})"
     _safe_remove(opt_file)
     db.mark_done(job)
+    _sync_catalog_safe(db, job, cfg)
 
 
 def _handle_force_mirror(job, cfg, db, notifier):
@@ -969,6 +992,7 @@ def _handle_force_mirror(job, cfg, db, notifier):
         job["mirrored_at"] = time.time()
         _safe_remove(opt_file)
         db.mark_done(job)
+        _sync_catalog_safe(db, job, cfg)
     else:
         db.move_to_failed(job, f"force mirror failed: {mirrors['errors']}")
 

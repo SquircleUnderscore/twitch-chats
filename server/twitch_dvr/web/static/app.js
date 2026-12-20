@@ -3,6 +3,8 @@ let cachedStreamers = [];
 let previewStreamerName = null;
 let streamerModalObj = null;
 let previewModalObj = null;
+let mirrorModalObj = null;
+let catalogPollTimer = null;
 
 const ICON_MOON = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`;
 const ICON_SUN = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`;
@@ -90,14 +92,15 @@ function switchTab(tab) {
   document.querySelectorAll("#mainTabs .nav-link").forEach(a => {
     a.classList.toggle("active", a.dataset.tab === tab);
   });
-  ["overview", "jobs", "streamers", "rattrapage", "settings", "logs"].forEach(name => {
+  ["overview", "jobs", "streamers", "rattrapage", "requests", "settings", "logs"].forEach(name => {
     document.getElementById(`tab-${name}`).classList.toggle("d-none", name !== tab);
   });
   if (tab === "overview") loadOverview();
   if (tab === "jobs") loadJobs();
   if (tab === "streamers") loadStreamers();
   if (tab === "rattrapage") { loadStreamersForSelect(); loadOrphans(); }
-  if (tab === "settings") loadSettings();
+  if (tab === "requests") loadRequests();
+  if (tab === "settings") { loadSettings(); refreshCatalogImportStatus(); }
   if (tab === "logs") loadLogs();
 }
 
@@ -362,7 +365,10 @@ async function loadStreamers() {
         visBadges.push(`<span class="badge bg-yellow-lt me-1 mt-1">Hors playlist gén.</span>`);
       }
       if (s.include_in_description === false) {
-        visBadges.push(`<span class="badge bg-yellow-lt mt-1">Hors description</span>`);
+        visBadges.push(`<span class="badge bg-yellow-lt me-1 mt-1">Hors description</span>`);
+      }
+      if (s.include_in_public_site === false) {
+        visBadges.push(`<span class="badge bg-orange-lt mt-1">Hors site public</span>`);
       }
       return `<div class="col-md-6 col-lg-4">
         <div class="card">
@@ -402,6 +408,7 @@ function openAddStreamerModal() {
   document.getElementById("sm-enabled").checked = true;
   document.getElementById("sm-in-general").checked = true;
   document.getElementById("sm-in-desc").checked = true;
+  document.getElementById("sm-in-public").checked = true;
   document.getElementById("sm-white-bg").checked = false;
   document.getElementById("sm-white-wrap").classList.remove("d-none");
   document.getElementById("sm-bg-file").value = "";
@@ -425,6 +432,7 @@ function openEditStreamerModal(name) {
   document.getElementById("sm-enabled").checked = !!s.enabled;
   document.getElementById("sm-in-general").checked = s.include_in_general_playlist !== false;
   document.getElementById("sm-in-desc").checked = s.include_in_description !== false;
+  document.getElementById("sm-in-public").checked = s.include_in_public_site !== false;
   document.getElementById("sm-white-wrap").classList.add("d-none");
   document.getElementById("sm-bg-file").value = "";
   streamerModalObj.show();
@@ -439,6 +447,7 @@ async function saveStreamerModal() {
   const enabled = document.getElementById("sm-enabled").checked;
   const include_in_general_playlist = document.getElementById("sm-in-general").checked;
   const include_in_description = document.getElementById("sm-in-desc").checked;
+  const include_in_public_site = document.getElementById("sm-in-public").checked;
   const bgFile = document.getElementById("sm-bg-file").files[0];
 
   try {
@@ -448,7 +457,7 @@ async function saveStreamerModal() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name, playlist_id, text_color, bg_darken, enabled,
-          include_in_general_playlist, include_in_description,
+          include_in_general_playlist, include_in_description, include_in_public_site,
           create_white_bg: document.getElementById("sm-white-bg").checked,
         }),
       });
@@ -458,7 +467,7 @@ async function saveStreamerModal() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           playlist_id, text_color, bg_darken, enabled,
-          include_in_general_playlist, include_in_description,
+          include_in_general_playlist, include_in_description, include_in_public_site,
         }),
       });
     }
@@ -628,10 +637,160 @@ async function loadLogs() {
   } catch (e) { showToast(e.message, "error"); }
 }
 
+const REQ_REASON_LABELS = {
+  blocked_no_mirror: "Bloquée sans miroir",
+  mirror_expired: "Miroir expiré",
+  missing_chat: "Chat manquant",
+  other: "Autre",
+};
+
+function updateRequestsBadge(count) {
+  const el = document.getElementById("nav-requests-badge");
+  if (!el) return;
+  if (count > 0) {
+    el.textContent = String(count);
+    el.classList.remove("d-none");
+  } else {
+    el.classList.add("d-none");
+  }
+}
+
+async function pollRequestsBadge() {
+  try {
+    const data = await (await api("/api/requests?status=open&limit=1")).json();
+    updateRequestsBadge(data.open_count || 0);
+  } catch (_) {}
+}
+
+async function loadRequests() {
+  const st = document.getElementById("requests-filter-status").value;
+  const params = new URLSearchParams();
+  if (st) params.set("status", st);
+  try {
+    const data = await (await api("/api/requests?" + params.toString())).json();
+    updateRequestsBadge(data.open_count || 0);
+    const tbody = document.getElementById("requests-body");
+    if (!data.requests.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="text-secondary">Aucune demande trouvée.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = data.requests.map(r => {
+      const statusBadge = r.status === "open"
+        ? `<span class="badge bg-yellow-lt">En attente</span>`
+        : `<span class="badge bg-green-lt">Résolue</span>`;
+      const reasonLabel = REQ_REASON_LABELS[r.reason] || r.reason;
+      const msgHtml = r.message ? `<div class="text-secondary small mt-1">« ${esc(r.message)} »</div>` : "";
+      const bhEsc = esc((r.buzzheavier_url || "").replace(/'/g, "\\'"));
+      const gfEsc = esc((r.gofile_url || "").replace(/'/g, "\\'"));
+      const actions = [
+        `<button class="btn btn-sm btn-outline-primary" onclick="openMirrorModal('${esc(r.yt_video_id)}', '${esc((r.title || "").replace(/'/g, "\\'"))}', '${bhEsc}', '${gfEsc}')">Miroirs</button>`,
+      ];
+      if (r.status === "open") {
+        actions.push(`<button class="btn btn-sm btn-outline-success" onclick="resolveRequest(${r.id})">Résolu</button>`);
+      }
+      actions.push(`<button class="btn btn-sm btn-outline-danger" onclick="deleteRequest(${r.id})">Suppr</button>`);
+      return `<tr>
+        <td class="text-nowrap small">${fmtDate(r.created_at)}</td>
+        <td><strong>${esc(r.streamer)}</strong></td>
+        <td>
+          <a href="https://youtu.be/${esc(r.yt_video_id)}" target="_blank" class="text-reset">${esc(r.title)}</a>
+          ${msgHtml}
+        </td>
+        <td class="small">${esc(reasonLabel)}</td>
+        <td>${statusBadge}</td>
+        <td class="text-end text-nowrap"><div class="btn-list justify-content-end">${actions.join("")}</div></td>
+      </tr>`;
+    }).join("");
+  } catch (e) { showToast(e.message, "error"); }
+}
+
+function openMirrorModal(videoId, title, bhUrl, gfUrl) {
+  document.getElementById("mm-video-id").value = videoId;
+  document.getElementById("mirrorModalTitle").textContent = `Miroirs — ${title}`;
+  document.getElementById("mm-buzzheavier").value = bhUrl || "";
+  document.getElementById("mm-gofile").value = gfUrl || "";
+  mirrorModalObj.show();
+}
+
+async function saveMirrorModal() {
+  const vid = document.getElementById("mm-video-id").value;
+  const bh = document.getElementById("mm-buzzheavier").value.trim();
+  const gf = document.getElementById("mm-gofile").value.trim();
+  try {
+    await api(`/api/catalog/${encodeURIComponent(vid)}/mirrors`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ buzzheavier_url: bh, gofile_url: gf }),
+    });
+    mirrorModalObj.hide();
+    showToast("Liens miroirs mis à jour dans le catalogue public.");
+    loadRequests();
+  } catch (e) { showToast(e.message, "error"); }
+}
+
+async function resolveRequest(reqId) {
+  try {
+    await api(`/api/requests/${reqId}/resolve`, { method: "POST" });
+    showToast("Demande marquée comme résolue.");
+    loadRequests();
+  } catch (e) { showToast(e.message, "error"); }
+}
+
+async function deleteRequest(reqId) {
+  if (!confirm("Supprimer cette demande ?")) return;
+  try {
+    await api(`/api/requests/${reqId}`, { method: "DELETE" });
+    showToast("Demande supprimée.");
+    loadRequests();
+  } catch (e) { showToast(e.message, "error"); }
+}
+
+async function refreshCatalogImportStatus() {
+  try {
+    const data = await (await api("/api/catalog/import/status")).json();
+    const el = document.getElementById("catalog-import-status");
+    const btn = document.getElementById("btn-sync-catalog");
+    if (!el || !btn) return;
+    const total = data.catalog_stats ? data.catalog_stats.total_vods : 0;
+    const blocked = data.catalog_stats ? data.catalog_stats.blocked_vods : 0;
+    if (data.running) {
+      el.textContent = `${data.message || "Synchronisation en cours..."} (${total} VODs)`;
+      btn.disabled = true;
+      btn.textContent = "Synchronisation...";
+      if (!catalogPollTimer) {
+        catalogPollTimer = setInterval(refreshCatalogImportStatus, 2500);
+      }
+    } else {
+      btn.disabled = false;
+      btn.textContent = "Synchroniser les anciens lives";
+      if (catalogPollTimer) {
+        clearInterval(catalogPollTimer);
+        catalogPollTimer = null;
+      }
+      if (data.last_error) {
+        el.innerHTML = `<span class="text-danger">Erreur : ${esc(data.last_error)}</span>`;
+      } else if (data.last_result) {
+        el.textContent = `${total} VODs en catalogue (${blocked} bloquées) • Dernier import : ${data.last_result.imported} importées (${data.last_result.quota_units} unités API).`;
+      } else {
+        el.textContent = `${total} VODs actuellement dans le catalogue public (${blocked} bloquées).`;
+      }
+    }
+  } catch (_) {}
+}
+
+async function triggerCatalogImport() {
+  try {
+    await api("/api/catalog/import", { method: "POST" });
+    showToast("Synchronisation du catalogue YouTube lancée.");
+    refreshCatalogImportStatus();
+  } catch (e) { showToast(e.message, "error"); }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   applyTheme(localStorage.getItem("dvr_theme") || "light");
   streamerModalObj = new bootstrap.Modal(document.getElementById("streamerModal"));
   previewModalObj = new bootstrap.Modal(document.getElementById("previewModal"));
+  mirrorModalObj = new bootstrap.Modal(document.getElementById("mirrorModal"));
 
   document.getElementById("sm-color-picker").addEventListener("input", e => {
     document.getElementById("sm-color").value = e.target.value.toUpperCase();
@@ -650,9 +809,12 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   loadOverview();
+  pollRequestsBadge();
   setInterval(() => {
     if (currentTab === "overview") loadOverview();
     else if (currentTab === "jobs") loadJobs();
+    else if (currentTab === "requests") loadRequests();
     else if (currentTab === "logs") loadLogs();
+    pollRequestsBadge();
   }, 5000);
 });

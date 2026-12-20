@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
 import os
 import shutil
 import sqlite3
@@ -123,6 +124,44 @@ class DVRDatabase:
                     last_heartbeat REAL NOT NULL,
                     extra_json TEXT NOT NULL DEFAULT '{}'
                 );
+
+                CREATE TABLE IF NOT EXISTS vod_catalog (
+                    yt_video_id TEXT PRIMARY KEY,
+                    streamer TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    raw_title TEXT NOT NULL DEFAULT '',
+                    date_str TEXT NOT NULL DEFAULT '',
+                    published_at REAL NOT NULL DEFAULT 0.0,
+                    duration_seconds INTEGER NOT NULL DEFAULT 0,
+                    thumbnail_url TEXT NOT NULL DEFAULT '',
+                    playlist_id TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'dvr',
+                    is_blocked INTEGER NOT NULL DEFAULT 0,
+                    block_reason TEXT NOT NULL DEFAULT '',
+                    buzzheavier_url TEXT NOT NULL DEFAULT '',
+                    gofile_url TEXT NOT NULL DEFAULT '',
+                    mirrored_at REAL,
+                    chat_gh_ref TEXT NOT NULL DEFAULT '',
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                );
+                CREATE INDEX IF NOT EXISTS idx_vod_catalog_streamer_pub ON vod_catalog(streamer, published_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_vod_catalog_pub ON vod_catalog(published_at DESC);
+
+                CREATE TABLE IF NOT EXISTS vod_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    yt_video_id TEXT NOT NULL,
+                    streamer TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT 'blocked_no_mirror',
+                    message TEXT NOT NULL DEFAULT '',
+                    requester_ip_hash TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at REAL NOT NULL,
+                    resolved_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_vod_requests_status_created ON vod_requests(status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_vod_requests_video_created ON vod_requests(yt_video_id, created_at DESC);
                 """
             )
             cols = {
@@ -530,3 +569,476 @@ class DVRDatabase:
                 d["extra"] = {}
             d["alive"] = (time.time() - d["last_heartbeat"]) < 90.0
             return d
+
+    # --- Public VOD Catalog ---
+
+    def _row_to_vod(self, row):
+        if not row:
+            return None
+        d = dict(row)
+        d["is_blocked"] = bool(d.get("is_blocked"))
+        d["hidden"] = bool(d.get("hidden"))
+        return d
+
+    def upsert_vod_catalog(self, entry, force_mirrors=False):
+        yt_video_id = (entry.get("yt_video_id") or "").strip()
+        if not yt_video_id:
+            return None
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            existing_row = conn.execute(
+                "SELECT * FROM vod_catalog WHERE yt_video_id = ?", (yt_video_id,)
+            ).fetchone()
+            existing = dict(existing_row) if existing_row else None
+
+            streamer = (entry.get("streamer") or (existing["streamer"] if existing else "unknown")).strip()
+            title = (entry.get("title") or (existing["title"] if existing else "VOD")).strip()
+            raw_title = (entry.get("raw_title") or (existing["raw_title"] if existing else "") or title).strip()
+            date_str = (entry.get("date_str") or (existing["date_str"] if existing else "")).strip()
+
+            incoming_pub = float(entry.get("published_at") or 0.0)
+            existing_pub = float(existing["published_at"] or 0.0) if existing else 0.0
+            if incoming_pub > 0 and (
+                existing is None
+                or existing_pub <= 0
+                or entry.get("source") == "youtube_import"
+            ):
+                published_at = incoming_pub
+            else:
+                published_at = existing_pub if existing_pub > 0 else incoming_pub
+
+            incoming_dur = int(entry.get("duration_seconds") or 0)
+            existing_dur = int(existing["duration_seconds"] or 0) if existing else 0
+            duration_seconds = incoming_dur if incoming_dur > 0 else existing_dur
+
+            incoming_thumb = (entry.get("thumbnail_url") or "").strip()
+            existing_thumb = (existing["thumbnail_url"] or "").strip() if existing else ""
+            if incoming_thumb and (
+                not existing_thumb
+                or entry.get("source") == "youtube_import"
+                or "hqdefault.jpg" in existing_thumb
+            ):
+                thumbnail_url = incoming_thumb
+            else:
+                thumbnail_url = existing_thumb or f"https://i.ytimg.com/vi/{yt_video_id}/hqdefault.jpg"
+
+            playlist_id = (entry.get("playlist_id") or (existing["playlist_id"] if existing else "")).strip()
+            source = (entry.get("source") or (existing["source"] if existing else "dvr")).strip()
+            if existing and existing.get("source") == "youtube_import" and source == "dvr":
+                source = "youtube_import"
+
+            if "is_blocked" in entry and entry["is_blocked"] is not None:
+                is_blocked = int(bool(entry["is_blocked"]))
+                block_reason = str(entry.get("block_reason") or "")
+                if not is_blocked and existing and existing.get("is_blocked") and entry.get("source") == "youtube_import" and entry.get("block_reason") == "":
+                    # Keep explicit block status if YouTube API doesn't contradict it via regionRestriction
+                    block_reason = ""
+            elif existing:
+                is_blocked = int(bool(existing["is_blocked"]))
+                block_reason = str(existing["block_reason"] or "")
+            else:
+                is_blocked = 0
+                block_reason = ""
+
+            if force_mirrors:
+                buzzheavier_url = str(entry.get("buzzheavier_url") or "").strip()
+                gofile_url = str(entry.get("gofile_url") or "").strip()
+                mirrored_at = entry.get("mirrored_at")
+            else:
+                buzzheavier_url = (entry.get("buzzheavier_url") or "").strip() or (
+                    (existing["buzzheavier_url"] or "").strip() if existing else ""
+                )
+                gofile_url = (entry.get("gofile_url") or "").strip() or (
+                    (existing["gofile_url"] or "").strip() if existing else ""
+                )
+                mirrored_at = entry.get("mirrored_at") or (existing["mirrored_at"] if existing else None)
+
+            chat_gh_ref = (entry.get("chat_gh_ref") or "").strip() or (
+                (existing["chat_gh_ref"] or "").strip() if existing else ""
+            )
+            hidden = int(bool(entry["hidden"])) if "hidden" in entry and entry["hidden"] is not None else (
+                int(bool(existing["hidden"])) if existing else 0
+            )
+
+            conn.execute(
+                """
+                INSERT INTO vod_catalog (
+                    yt_video_id, streamer, title, raw_title, date_str, published_at,
+                    duration_seconds, thumbnail_url, playlist_id, source,
+                    is_blocked, block_reason, buzzheavier_url, gofile_url,
+                    mirrored_at, chat_gh_ref, hidden, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(yt_video_id) DO UPDATE SET
+                    streamer=excluded.streamer,
+                    title=excluded.title,
+                    raw_title=excluded.raw_title,
+                    date_str=excluded.date_str,
+                    published_at=excluded.published_at,
+                    duration_seconds=excluded.duration_seconds,
+                    thumbnail_url=excluded.thumbnail_url,
+                    playlist_id=excluded.playlist_id,
+                    source=excluded.source,
+                    is_blocked=excluded.is_blocked,
+                    block_reason=excluded.block_reason,
+                    buzzheavier_url=excluded.buzzheavier_url,
+                    gofile_url=excluded.gofile_url,
+                    mirrored_at=excluded.mirrored_at,
+                    chat_gh_ref=excluded.chat_gh_ref,
+                    hidden=excluded.hidden,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    yt_video_id, streamer, title, raw_title, date_str, published_at,
+                    duration_seconds, thumbnail_url, playlist_id, source,
+                    is_blocked, block_reason, buzzheavier_url, gofile_url,
+                    mirrored_at, chat_gh_ref, hidden, now,
+                ),
+            )
+        return yt_video_id
+
+    def update_vod_mirrors(
+        self,
+        yt_video_id,
+        buzzheavier_url=None,
+        gofile_url=None,
+        mirrored_at=None,
+        is_blocked=None,
+        block_reason=None,
+    ):
+        yt_video_id = (yt_video_id or "").strip()
+        if not yt_video_id:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM vod_catalog WHERE yt_video_id = ?", (yt_video_id,)
+            ).fetchone()
+            if not row:
+                return None
+            cur = dict(row)
+            new_bh = cur["buzzheavier_url"] if buzzheavier_url is None else str(buzzheavier_url).strip()
+            new_gf = cur["gofile_url"] if gofile_url is None else str(gofile_url).strip()
+            new_mt = cur["mirrored_at"] if mirrored_at is None else mirrored_at
+            if (new_bh or new_gf) and new_mt is None:
+                new_mt = time.time()
+            new_blk = cur["is_blocked"] if is_blocked is None else int(bool(is_blocked))
+            new_rsn = cur["block_reason"] if block_reason is None else str(block_reason)
+            now = time.time()
+            conn.execute(
+                """
+                UPDATE vod_catalog
+                SET buzzheavier_url = ?, gofile_url = ?, mirrored_at = ?,
+                    is_blocked = ?, block_reason = ?, updated_at = ?
+                WHERE yt_video_id = ?
+                """,
+                (new_bh, new_gf, new_mt, new_blk, new_rsn, now, yt_video_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM vod_catalog WHERE yt_video_id = ?", (yt_video_id,)
+            ).fetchone()
+            return self._row_to_vod(updated)
+
+    def sync_job_to_catalog(self, job):
+        if not isinstance(job, dict):
+            return None
+        yt_video_id = (job.get("yt_video_id") or "").strip()
+        if not yt_video_id:
+            return None
+        raw_title = (job.get("raw_title") or "Live").strip()
+        date_str = (job.get("date_str") or "").strip()
+        published_at = float(job.get("finished_at") or job.get("created_at") or 0.0)
+        if published_at <= 0 and date_str:
+            try:
+                published_at = datetime.strptime(date_str, "%d-%m-%Y").replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                published_at = time.time()
+
+        copyright_status = str(job.get("copyright_status") or "")
+        is_blocked = copyright_status.startswith("blocked")
+        block_reason = ""
+        if is_blocked:
+            if "(" in copyright_status and copyright_status.endswith(")"):
+                block_reason = copyright_status.split("(", 1)[1][:-1].strip()
+            else:
+                block_reason = copyright_status
+
+        bh_url = (job.get("buzzheavier_url") or "").strip()
+        gf_url = (job.get("gofile_url") or "").strip()
+        mirrored_at = job.get("mirrored_at")
+        if (bh_url or gf_url) and not mirrored_at:
+            mirrored_at = job.get("finished_at") or job.get("updated_at") or job.get("created_at")
+
+        return self.upsert_vod_catalog({
+            "yt_video_id": yt_video_id,
+            "streamer": job.get("streamer", "unknown"),
+            "title": raw_title,
+            "raw_title": raw_title,
+            "date_str": date_str,
+            "published_at": published_at,
+            "duration_seconds": int(job.get("duration_seconds") or 0),
+            "thumbnail_url": f"https://i.ytimg.com/vi/{yt_video_id}/hqdefault.jpg",
+            "source": "dvr",
+            "is_blocked": is_blocked if copyright_status else None,
+            "block_reason": block_reason,
+            "buzzheavier_url": bh_url,
+            "gofile_url": gf_url,
+            "mirrored_at": mirrored_at,
+            "chat_gh_ref": (job.get("chat_gh_ref") or "").strip(),
+        })
+
+    def sync_all_done_jobs_to_catalog(self, excluded_streamers=None):
+        excluded_lower = {s.lower() for s in (excluded_streamers or ())}
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE state IN ('done', 'pending_copyright_check', 'pending_force_mirror') ORDER BY created_at DESC"
+            ).fetchall()
+        synced = 0
+        for row in rows:
+            job = self._row_to_job(row)
+            if not job.get("yt_video_id"):
+                continue
+            if (job.get("streamer") or "").lower() in excluded_lower:
+                continue
+            if self.sync_job_to_catalog(job):
+                synced += 1
+        return synced
+
+    def get_vod(self, yt_video_id):
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM vod_catalog WHERE yt_video_id = ?", ((yt_video_id or "").strip(),)
+            ).fetchone()
+            return self._row_to_vod(row)
+
+    def delete_vods_by_streamers(self, streamer_names):
+        names_lower = [s.strip().lower() for s in (streamer_names or ()) if s and s.strip()]
+        if not names_lower:
+            return 0
+        placeholders = ",".join("?" for _ in names_lower)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM vod_catalog WHERE LOWER(streamer) IN ({placeholders})",
+                names_lower,
+            )
+            return cur.rowcount
+
+    def query_vod_catalog(
+        self,
+        allowed_streamers=None,
+        excluded_streamers=None,
+        streamer=None,
+        query=None,
+        status_filter=None,
+        year=None,
+        sort="newest",
+        page=1,
+        per_page=24,
+    ):
+        page = max(1, int(page or 1))
+        per_page = max(1, min(100, int(per_page or 24)))
+        clauses = ["hidden = 0"]
+        params = []
+
+        if excluded_streamers:
+            ex_lower = sorted({s.strip().lower() for s in excluded_streamers if s and s.strip()})
+            if ex_lower:
+                ph = ",".join("?" for _ in ex_lower)
+                clauses.append(f"LOWER(streamer) NOT IN ({ph})")
+                params.extend(ex_lower)
+
+        if allowed_streamers is not None:
+            al_lower = sorted({s.strip().lower() for s in allowed_streamers if s and s.strip()})
+            if not al_lower:
+                return {"items": [], "total": 0, "page": page, "per_page": per_page, "total_pages": 1}
+            ph = ",".join("?" for _ in al_lower)
+            clauses.append(f"LOWER(streamer) IN ({ph})")
+            params.extend(al_lower)
+
+        if streamer:
+            clauses.append("LOWER(streamer) = ?")
+            params.append(streamer.strip().lower())
+
+        if query:
+            tokens = [t.strip().lower() for t in str(query).split() if t.strip()]
+            for tok in tokens[:8]:
+                like = f"%{tok}%"
+                clauses.append(
+                    "(LOWER(title) LIKE ? OR LOWER(raw_title) LIKE ? OR LOWER(streamer) LIKE ? OR LOWER(date_str) LIKE ?)"
+                )
+                params.extend([like, like, like, like])
+
+        if status_filter == "available":
+            clauses.append("is_blocked = 0")
+        elif status_filter == "blocked":
+            clauses.append("is_blocked = 1")
+        elif status_filter == "with_chat":
+            clauses.append("chat_gh_ref != ''")
+
+        if year:
+            yr_str = str(year).strip()
+            if yr_str.isdigit() and len(yr_str) == 4:
+                yr_int = int(yr_str)
+                start_ts = datetime(yr_int, 1, 1, tzinfo=timezone.utc).timestamp()
+                end_ts = datetime(yr_int + 1, 1, 1, tzinfo=timezone.utc).timestamp()
+                clauses.append("(date_str LIKE ? OR (published_at >= ? AND published_at < ?))")
+                params.extend([f"%-{yr_str}", start_ts, end_ts])
+
+        order_map = {
+            "newest": "published_at DESC, updated_at DESC",
+            "oldest": "published_at ASC, updated_at ASC",
+            "longest": "duration_seconds DESC, published_at DESC",
+        }
+        order_sql = order_map.get(sort, order_map["newest"])
+        where = f"WHERE {' AND '.join(clauses)}"
+
+        with self._lock, self._connect() as conn:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM vod_catalog {where}", params).fetchone()[0])
+            total_pages = max(1, math.ceil(total / per_page)) if total else 1
+            offset = (page - 1) * per_page
+            rows = conn.execute(
+                f"SELECT * FROM vod_catalog {where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                params + [per_page, offset],
+            ).fetchall()
+
+        return {
+            "items": [self._row_to_vod(r) for r in rows],
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": total_pages,
+        }
+
+    def get_catalog_stats(self, excluded_streamers=None):
+        clauses = ["hidden = 0"]
+        params = []
+        if excluded_streamers:
+            ex_lower = sorted({s.strip().lower() for s in excluded_streamers if s and s.strip()})
+            if ex_lower:
+                ph = ",".join("?" for _ in ex_lower)
+                clauses.append(f"LOWER(streamer) NOT IN ({ph})")
+                params.extend(ex_lower)
+        where = f"WHERE {' AND '.join(clauses)}"
+
+        with self._lock, self._connect() as conn:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM vod_catalog {where}", params).fetchone()[0])
+            blocked = int(
+                conn.execute(f"SELECT COUNT(*) FROM vod_catalog {where} AND is_blocked = 1", params).fetchone()[0]
+            )
+            by_rows = conn.execute(
+                f"SELECT streamer, COUNT(*) AS cnt FROM vod_catalog {where} GROUP BY streamer ORDER BY cnt DESC",
+                params,
+            ).fetchall()
+            date_rows = conn.execute(
+                f"SELECT date_str, published_at FROM vod_catalog {where}",
+                params,
+            ).fetchall()
+
+        by_streamer = {r["streamer"]: int(r["cnt"]) for r in by_rows}
+        years = set()
+        for r in date_rows:
+            ds = (r["date_str"] or "").strip()
+            if len(ds) >= 10 and ds[-4:].isdigit():
+                years.add(ds[-4:])
+            elif float(r["published_at"] or 0.0) > 0:
+                years.add(str(datetime.fromtimestamp(float(r["published_at"]), tz=timezone.utc).year))
+
+        return {
+            "total_vods": total,
+            "blocked_vods": blocked,
+            "by_streamer": by_streamer,
+            "years": sorted(years, reverse=True),
+        }
+
+    # --- Public VOD Requests ---
+
+    def has_recent_open_request(self, yt_video_id, within_seconds=21600):
+        since = time.time() - float(within_seconds)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM vod_requests
+                WHERE yt_video_id = ? AND status = 'open' AND created_at >= ?
+                """,
+                ((yt_video_id or "").strip(), since),
+            ).fetchone()
+            return int(row[0]) > 0
+
+    def count_recent_requests_by_ip(self, ip_hash, within_seconds=3600):
+        if not ip_hash:
+            return 0
+        since = time.time() - float(within_seconds)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM vod_requests
+                WHERE requester_ip_hash = ? AND created_at >= ?
+                """,
+                (ip_hash, since),
+            ).fetchone()
+            return int(row[0])
+
+    def create_vod_request(self, yt_video_id, streamer, title, reason, message, ip_hash):
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO vod_requests (
+                    yt_video_id, streamer, title, reason, message, requester_ip_hash, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+                """,
+                (
+                    str(yt_video_id).strip(),
+                    str(streamer).strip(),
+                    str(title).strip()[:300],
+                    str(reason).strip()[:64],
+                    str(message or "").strip()[:300],
+                    str(ip_hash or ""),
+                    now,
+                ),
+            )
+            req_id = cur.lastrowid
+            row = conn.execute("SELECT * FROM vod_requests WHERE id = ?", (req_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_open_request_video_ids(self):
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT yt_video_id FROM vod_requests WHERE status = 'open'"
+            ).fetchall()
+            return {r["yt_video_id"] for r in rows}
+
+    def list_vod_requests(self, status=None, limit=100):
+        clauses = []
+        params = []
+        if status in ("open", "resolved"):
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT r.*, c.buzzheavier_url, c.gofile_url, c.mirrored_at, c.is_blocked, c.block_reason
+            FROM vod_requests r
+            LEFT JOIN vod_catalog c ON c.yt_video_id = r.yt_video_id
+            {where}
+            ORDER BY r.created_at DESC
+            LIMIT ?
+        """
+        params.append(int(limit))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def resolve_vod_request(self, req_id):
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE vod_requests SET status = 'resolved', resolved_at = ? WHERE id = ?",
+                (now, int(req_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM vod_requests WHERE id = ?", (int(req_id),)).fetchone()
+            return dict(row) if row else None
+
+    def delete_vod_request(self, req_id):
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM vod_requests WHERE id = ?", (int(req_id),))
+            return cur.rowcount > 0

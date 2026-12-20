@@ -35,6 +35,8 @@ def _normalize_config(cfg):
     cfg["backgrounds_dir"] = backgrounds_dir
     cfg.setdefault("web_host", "0.0.0.0")
     cfg.setdefault("web_port", 8090)
+    cfg.setdefault("public_host", "0.0.0.0")
+    cfg.setdefault("public_port", 8091)
     cfg.setdefault("yt_dlp_path", "/usr/local/bin/yt-dlp")
     cfg.setdefault("curl_path", "/usr/bin/curl")
     cfg.setdefault("enable_copyright_mirror", True)
@@ -50,6 +52,10 @@ def _normalize_config(cfg):
         scfg.setdefault("enabled", True)
         scfg.setdefault("include_in_general_playlist", True)
         scfg.setdefault("include_in_description", True)
+        scfg.setdefault(
+            "include_in_public_site",
+            bool(scfg.get("include_in_general_playlist", True)),
+        )
         base_image = scfg.get("base_image", "")
         if base_image and not os.path.isabs(base_image):
             scfg["base_image_path"] = os.path.join(backgrounds_dir, base_image)
