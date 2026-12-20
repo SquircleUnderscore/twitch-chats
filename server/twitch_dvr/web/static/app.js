@@ -236,10 +236,6 @@ function fmtMirrorCountdown(baseTs, retentionDays) {
 
 function stateBadge(job) {
   const state = typeof job === "string" ? job : job.state;
-  const copyStatus = typeof job === "object" ? String(job.copyright_status || "") : "";
-  if (state === "done" && copyStatus.startsWith("blocked")) {
-    return `<span class="badge bg-orange-lt" title="${esc(copyStatus)}">Bloqué copyright</span>`;
-  }
   const map = {
     pending_download: ["bg-secondary-lt", "Téléchargement"],
     pending_remux: ["bg-cyan-lt", "Remux / Concat"],
