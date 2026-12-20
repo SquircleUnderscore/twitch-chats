@@ -138,6 +138,7 @@ class DVRDatabase:
                     source TEXT NOT NULL DEFAULT 'dvr',
                     is_blocked INTEGER NOT NULL DEFAULT 0,
                     block_reason TEXT NOT NULL DEFAULT '',
+                    transferit_url TEXT NOT NULL DEFAULT '',
                     buzzheavier_url TEXT NOT NULL DEFAULT '',
                     gofile_url TEXT NOT NULL DEFAULT '',
                     mirrored_at REAL,
@@ -171,6 +172,14 @@ class DVRDatabase:
             if "active_files_json" not in cols:
                 conn.execute(
                     "ALTER TABLE live_status ADD COLUMN active_files_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            vod_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(vod_catalog)").fetchall()
+            }
+            if "transferit_url" not in vod_cols:
+                conn.execute(
+                    "ALTER TABLE vod_catalog ADD COLUMN transferit_url TEXT NOT NULL DEFAULT ''"
                 )
 
     def _row_to_job(self, row):
@@ -641,10 +650,14 @@ class DVRDatabase:
                 block_reason = ""
 
             if force_mirrors:
+                transferit_url = str(entry.get("transferit_url") or "").strip()
                 buzzheavier_url = str(entry.get("buzzheavier_url") or "").strip()
                 gofile_url = str(entry.get("gofile_url") or "").strip()
                 mirrored_at = entry.get("mirrored_at")
             else:
+                transferit_url = (entry.get("transferit_url") or "").strip() or (
+                    (existing.get("transferit_url") or "").strip() if existing else ""
+                )
                 buzzheavier_url = (entry.get("buzzheavier_url") or "").strip() or (
                     (existing["buzzheavier_url"] or "").strip() if existing else ""
                 )
@@ -665,9 +678,9 @@ class DVRDatabase:
                 INSERT INTO vod_catalog (
                     yt_video_id, streamer, title, raw_title, date_str, published_at,
                     duration_seconds, thumbnail_url, playlist_id, source,
-                    is_blocked, block_reason, buzzheavier_url, gofile_url,
+                    is_blocked, block_reason, transferit_url, buzzheavier_url, gofile_url,
                     mirrored_at, chat_gh_ref, hidden, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(yt_video_id) DO UPDATE SET
                     streamer=excluded.streamer,
                     title=excluded.title,
@@ -680,6 +693,7 @@ class DVRDatabase:
                     source=excluded.source,
                     is_blocked=excluded.is_blocked,
                     block_reason=excluded.block_reason,
+                    transferit_url=excluded.transferit_url,
                     buzzheavier_url=excluded.buzzheavier_url,
                     gofile_url=excluded.gofile_url,
                     mirrored_at=excluded.mirrored_at,
@@ -690,7 +704,7 @@ class DVRDatabase:
                 (
                     yt_video_id, streamer, title, raw_title, date_str, published_at,
                     duration_seconds, thumbnail_url, playlist_id, source,
-                    is_blocked, block_reason, buzzheavier_url, gofile_url,
+                    is_blocked, block_reason, transferit_url, buzzheavier_url, gofile_url,
                     mirrored_at, chat_gh_ref, hidden, now,
                 ),
             )
@@ -699,6 +713,7 @@ class DVRDatabase:
     def update_vod_mirrors(
         self,
         yt_video_id,
+        transferit_url=None,
         buzzheavier_url=None,
         gofile_url=None,
         mirrored_at=None,
@@ -715,10 +730,11 @@ class DVRDatabase:
             if not row:
                 return None
             cur = dict(row)
+            new_ti = (cur.get("transferit_url") or "") if transferit_url is None else str(transferit_url).strip()
             new_bh = cur["buzzheavier_url"] if buzzheavier_url is None else str(buzzheavier_url).strip()
             new_gf = cur["gofile_url"] if gofile_url is None else str(gofile_url).strip()
             new_mt = cur["mirrored_at"] if mirrored_at is None else mirrored_at
-            if (new_bh or new_gf) and new_mt is None:
+            if (new_ti or new_bh or new_gf) and new_mt is None:
                 new_mt = time.time()
             new_blk = cur["is_blocked"] if is_blocked is None else int(bool(is_blocked))
             new_rsn = cur["block_reason"] if block_reason is None else str(block_reason)
@@ -726,11 +742,11 @@ class DVRDatabase:
             conn.execute(
                 """
                 UPDATE vod_catalog
-                SET buzzheavier_url = ?, gofile_url = ?, mirrored_at = ?,
+                SET transferit_url = ?, buzzheavier_url = ?, gofile_url = ?, mirrored_at = ?,
                     is_blocked = ?, block_reason = ?, updated_at = ?
                 WHERE yt_video_id = ?
                 """,
-                (new_bh, new_gf, new_mt, new_blk, new_rsn, now, yt_video_id),
+                (new_ti, new_bh, new_gf, new_mt, new_blk, new_rsn, now, yt_video_id),
             )
             updated = conn.execute(
                 "SELECT * FROM vod_catalog WHERE yt_video_id = ?", (yt_video_id,)
@@ -761,10 +777,11 @@ class DVRDatabase:
             else:
                 block_reason = copyright_status
 
+        ti_url = (job.get("transferit_url") or "").strip()
         bh_url = (job.get("buzzheavier_url") or "").strip()
         gf_url = (job.get("gofile_url") or "").strip()
         mirrored_at = job.get("mirrored_at")
-        if (bh_url or gf_url) and not mirrored_at:
+        if (ti_url or bh_url or gf_url) and not mirrored_at:
             mirrored_at = job.get("finished_at") or job.get("updated_at") or job.get("created_at")
 
         return self.upsert_vod_catalog({
@@ -779,6 +796,7 @@ class DVRDatabase:
             "source": "dvr",
             "is_blocked": is_blocked if copyright_status else None,
             "block_reason": block_reason,
+            "transferit_url": ti_url,
             "buzzheavier_url": bh_url,
             "gofile_url": gf_url,
             "mirrored_at": mirrored_at,
@@ -1014,7 +1032,7 @@ class DVRDatabase:
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
-            SELECT r.*, c.buzzheavier_url, c.gofile_url, c.mirrored_at, c.is_blocked, c.block_reason
+            SELECT r.*, c.transferit_url, c.buzzheavier_url, c.gofile_url, c.mirrored_at, c.is_blocked, c.block_reason
             FROM vod_requests r
             LEFT JOIN vod_catalog c ON c.yt_video_id = r.yt_video_id
             {where}

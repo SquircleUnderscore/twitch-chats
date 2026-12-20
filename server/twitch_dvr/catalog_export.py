@@ -98,6 +98,7 @@ def build_public_catalog_payload(cfg, db):
             ),
             "is_blocked": is_blocked,
             "block_reason": row.get("block_reason", "") if is_blocked else "",
+            "transferit_url": (row.get("transferit_url") or "").strip(),
             "buzzheavier_url": (row.get("buzzheavier_url") or "").strip(),
             "gofile_url": (row.get("gofile_url") or "").strip(),
             "mirrored_at": row.get("mirrored_at"),

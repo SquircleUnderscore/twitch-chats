@@ -30,6 +30,7 @@ import type { CatalogData, SortMode, StatusFilter, VodEntry } from "@/types"
 const PER_PAGE = 30
 const STORAGE_REQUESTS_KEY = "vod_requested_ids"
 const STORAGE_THEME_KEY = "vod_theme"
+const TRANSFERIT_RETENTION_DAYS = 90
 const BUZZHEAVIER_RETENTION_DAYS = 60
 const GOFILE_RETENTION_DAYS = 10
 
@@ -525,10 +526,14 @@ export default function App() {
             {pageItems.map((vod) => {
               const ytUrl = `https://youtu.be/${encodeURIComponent(vod.yt_video_id)}`
               const thumbUrl = safeHttpsUrl(vod.thumbnail_url)
+              const tiUrl = safeHttpsUrl(vod.transferit_url)
               const bhUrl = safeHttpsUrl(vod.buzzheavier_url)
               const gfUrl = safeHttpsUrl(vod.gofile_url)
               const chatUrl = safeHttpsUrl(vod.chat_gh_url)
               const dur = formatDuration(vod.duration_seconds)
+              const tiCd = tiUrl
+                ? mirrorCountdown(vod.mirrored_at, TRANSFERIT_RETENTION_DAYS)
+                : ""
               const bhCd = bhUrl
                 ? mirrorCountdown(vod.mirrored_at, BUZZHEAVIER_RETENTION_DAYS)
                 : ""
@@ -599,6 +604,17 @@ export default function App() {
                       <Button variant="outline" size="sm" className="font-normal" asChild>
                         <a href={ytUrl} target="_blank" rel="noopener noreferrer">
                           YouTube
+                        </a>
+                      </Button>
+                    )}
+
+                    {vod.is_blocked && tiUrl && (
+                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                        <a href={tiUrl} target="_blank" rel="noopener noreferrer">
+                          Transfer.it
+                          {tiCd && (
+                            <span className="ml-0.5 tabular-nums text-muted-foreground">{tiCd}</span>
+                          )}
                         </a>
                       </Button>
                     )}

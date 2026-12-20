@@ -1,6 +1,6 @@
 const REASON_LABELS = {
   blocked_no_mirror: "VOD bloquée sans miroir actif",
-  mirror_expired: "Lien Buzzheavier / Gofile expiré",
+  mirror_expired: "Lien Transfer.it / Gofile expiré",
   missing_chat: "Archive chat manquante",
   other: "Autre problème",
 }

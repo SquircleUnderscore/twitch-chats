@@ -227,8 +227,11 @@ def sync_mirror_log_to_catalog(root_dir, db):
                 existing = db.get_vod(vid)
                 if not existing:
                     continue
+                ti = kv.get("transferit", "")
                 bh = kv.get("buzzheavier", "")
                 gf = kv.get("gofile", "")
+                if ti.upper() in ("", "FAILED", "N/A"):
+                    ti = ""
                 if bh.upper() in ("", "FAILED", "N/A"):
                     bh = ""
                 if gf.upper() in ("", "FAILED", "N/A"):
@@ -244,12 +247,14 @@ def sync_mirror_log_to_catalog(root_dir, db):
                         mirrored_at = None
 
                 if (
-                    (bh and not existing.get("buzzheavier_url"))
+                    (ti and not existing.get("transferit_url"))
+                    or (bh and not existing.get("buzzheavier_url"))
                     or (gf and not existing.get("gofile_url"))
                     or (chat_ref and not existing.get("chat_gh_ref"))
                 ):
                     db.upsert_vod_catalog({
                         "yt_video_id": vid,
+                        "transferit_url": ti or None,
                         "buzzheavier_url": bh or None,
                         "gofile_url": gf or None,
                         "mirrored_at": mirrored_at,

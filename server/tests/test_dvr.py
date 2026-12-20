@@ -22,9 +22,9 @@ from twitch_dvr.db import DVRDatabase
 from twitch_dvr.media import merge_chapters_lists
 from twitch_dvr.mirrors import (
     check_youtube_video_status,
-    upload_to_buzzheavier,
     upload_to_gofile,
     upload_to_mirrors,
+    upload_to_transferit,
 )
 from twitch_dvr.notify import DiscordNotifier
 from twitch_dvr.thumbnail import (
@@ -378,7 +378,7 @@ def test_copyright_mirrors_and_helix(tmp_path, monkeypatch):
     assert classify_youtube_error('oauth2: "invalid_grant"') == "invalid_grant"
     assert classify_youtube_error("The thumbnail can't be set") == "thumbnail_only"
 
-    # Mock YouTube copyright blocked -> Buzzheavier + Gofile
+    # Mock YouTube copyright blocked -> Transfer.it + Gofile
     v_path = tmp_path / "blocked.mp4"
     v_path.write_bytes(b"mp4bytes")
     j = {
@@ -394,12 +394,12 @@ def test_copyright_mirrors_and_helix(tmp_path, monkeypatch):
     monkeypatch.setattr("twitch_dvr.worker.check_youtube_video_status", lambda *a, **k: ("blocked", "Bloque dans FR"))
     monkeypatch.setattr(
         "twitch_dvr.worker.upload_to_mirrors",
-        lambda *a, **k: {"buzzheavier": "https://buzzheavier.com/bh1", "gofile": "https://gofile.io/d/gf1", "errors": {}},
+        lambda *a, **k: {"transferit": "https://transfer.it/t/AbCdEf123456", "gofile": "https://gofile.io/d/gf1", "errors": {}},
     )
     _handle_copyright_check(j, cfg, db, notifier)
     saved = db.get_job(j["job_id"])
     assert saved["state"] == "done"
-    assert saved["buzzheavier_url"] == "https://buzzheavier.com/bh1"
+    assert saved["transferit_url"] == "https://transfer.it/t/AbCdEf123456"
     assert saved["gofile_url"] == "https://gofile.io/d/gf1"
     assert not v_path.exists()
     assert notifier.events[0][0] == "yt_copyright_mirrored"
@@ -417,19 +417,40 @@ def test_copyright_mirrors_and_helix(tmp_path, monkeypatch):
     st = helix.fetch_streams(["Zawa_Prod"])
     assert st["Zawa_Prod"]["is_live"] is True and st["Zawa_Prod"]["game_name"] == "GTA"
 
-    # Buzzheavier & Gofile curl parsers
+    # Transfer.it retry + Gofile curl parser
+    attempts = {"n": 0}
+    class FakeTxRes:
+        url = "https://transfer.it/t/TestHandle12"
+    class FakeTransferit:
+        def __init__(self, default_concurrency=4):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+        def upload(self, path, title=None):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("transient ws drop")
+            return FakeTxRes()
+
+    monkeypatch.setattr("twitch_dvr.mirrors.Transferit", FakeTransferit)
+    monkeypatch.setattr("twitch_dvr.mirrors.time.sleep", lambda *a: None)
+
     def fake_run(cmd, capture_output=True, text=True, timeout=None):
-        if "w.buzzheavier.com" in cmd[-1]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"data": {"id": "abc"}}), stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"status": "ok", "data": {"downloadPage": "https://gofile.io/d/xyz"}}), stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     dummy = tmp_path / "a #1.mp4"
     dummy.write_bytes(b"123")
-    assert upload_to_buzzheavier(str(dummy)) == ("https://buzzheavier.com/abc", None)
+    assert upload_to_transferit(str(dummy), title="T", max_attempts=2) == ("https://transfer.it/t/TestHandle12", None)
+    assert attempts["n"] == 2
     assert upload_to_gofile(str(dummy)) == ("https://gofile.io/d/xyz", None)
     res = upload_to_mirrors(str(dummy), cfg, "Zawa_Prod", "T", "vid")
-    assert res["buzzheavier"] == "https://buzzheavier.com/abc" and res["gofile"] == "https://gofile.io/d/xyz"
+    assert res["transferit"] == "https://transfer.it/t/TestHandle12" and res["gofile"] == "https://gofile.io/d/xyz"
+    mirror_log = (tmp_path / "replay" / "mirror_links.log").read_text(encoding="utf-8")
+    assert "transferit=https://transfer.it/t/TestHandle12" in mirror_log
+    assert "gofile=https://gofile.io/d/xyz" in mirror_log
 
 
 def test_fastapi_admin_panel_endpoints(tmp_path, monkeypatch):
@@ -711,7 +732,7 @@ def test_isolation_discord_formatting_orphans_and_streamlink_flags(tmp_path, mon
     monkeypatch.setattr("twitch_dvr.worker.check_youtube_video_status", lambda *a, **k: ("blocked", "Bloque dans FR"))
     monkeypatch.setattr(
         "twitch_dvr.worker.upload_to_mirrors",
-        lambda *a, **k: {"buzzheavier": "https://buzzheavier.com/bhX", "gofile": "https://gofile.io/d/gfX", "errors": {}},
+        lambda *a, **k: {"transferit": "https://transfer.it/t/AbCdEf12345X", "gofile": "https://gofile.io/d/gfX", "errors": {}},
     )
     _handle_copyright_check(cj, cfg, db, n_copy)
     saved_cj = db.get_job(cj["job_id"])
@@ -721,7 +742,7 @@ def test_isolation_discord_formatting_orphans_and_streamlink_flags(tmp_path, mon
     assert cat == "yt_copyright_mirrored" and ping_flag is False
     assert "copie miroir automatiquement" not in msg
     assert "**YouTubeBlocked** : https://youtu.be/yt999" in msg
-    assert "**Buzzheavier** : https://buzzheavier.com/bhX" in msg
+    assert "**Transfer.it** : https://transfer.it/t/AbCdEf12345X" in msg
     assert "**Gofile** : https://gofile.io/d/gfX" in msg
     assert "**Chat** : [TwChat:chats-2026-12/raz_test.json.gz]" in msg
 
@@ -966,6 +987,7 @@ def test_public_app_filters_isolation_requests_and_admin_sync(tmp_path, monkeypa
         "duration_seconds": 7200,
         "is_blocked": True,
         "block_reason": "Bloque dans FR",
+        "transferit_url": "https://transfer.it/t/OldTiLink123",
         "buzzheavier_url": "https://buzzheavier.com/abc",
         "mirrored_at": now - 86400 * 2,
     })
@@ -1007,6 +1029,7 @@ def test_public_app_filters_isolation_requests_and_admin_sync(tmp_path, monkeypa
 
     # Mirror countdown present
     blk_item = pub_client.get("/api/public/vods?status=blocked").json()["items"][0]
+    assert blk_item["transferit_days_left"] > 80
     assert blk_item["buzzheavier_days_left"] > 50
 
     # Requests: hidden & unknown -> 404
@@ -1052,10 +1075,11 @@ def test_public_app_filters_isolation_requests_and_admin_sync(tmp_path, monkeypa
     # Update mirrors manually
     upd = admin_client.put(
         "/api/catalog/pub_2/mirrors",
-        json={"buzzheavier_url": "https://buzzheavier.com/newlink", "gofile_url": "https://gofile.io/d/newgf"},
+        json={"transferit_url": "https://transfer.it/t/NewTiLink123", "gofile_url": "https://gofile.io/d/newgf"},
     )
     assert upd.status_code == 200
-    assert db.get_vod("pub_2")["buzzheavier_url"] == "https://buzzheavier.com/newlink"
+    assert db.get_vod("pub_2")["transferit_url"] == "https://transfer.it/t/NewTiLink123"
+    assert db.get_vod("pub_2")["gofile_url"] == "https://gofile.io/d/newgf"
 
     # Resolve request
     assert admin_client.post(f"/api/requests/{req_id}/resolve").status_code == 200
@@ -1091,6 +1115,7 @@ def test_catalog_export_and_github_publish(tmp_path, monkeypatch):
         "duration_seconds": 3600,
         "is_blocked": True,
         "block_reason": "Bloque FR",
+        "transferit_url": "https://transfer.it/t/ExportTi1234",
         "buzzheavier_url": "https://buzzheavier.com/xyz",
         "gofile_url": "https://gofile.io/d/xyz",
         "mirrored_at": now,
@@ -1106,6 +1131,7 @@ def test_catalog_export_and_github_publish(tmp_path, monkeypatch):
     payload = build_public_catalog_payload(cfg, db)
     assert len(payload["vods"]) == 1
     assert payload["vods"][0]["yt_video_id"] == "exp_1"
+    assert payload["vods"][0]["transferit_url"] == "https://transfer.it/t/ExportTi1234"
     assert "releases/download/chats-2026-12/exp_1.json.gz" in payload["vods"][0]["chat_gh_url"]
     assert all(s["name"] != "maobigschlong" for s in payload["streamers"])
     raw_dump = json.dumps(payload)
@@ -1246,11 +1272,15 @@ def test_security_hardening(tmp_path, monkeypatch):
 
     assert admin_client.put(
         "/api/catalog/sec_1/mirrors",
+        json={"transferit_url": "https://evil.example/x"},
+    ).status_code == 400
+    assert admin_client.put(
+        "/api/catalog/sec_1/mirrors",
         json={"buzzheavier_url": "https://evil.example/x"},
     ).status_code == 400
     assert admin_client.put(
         "/api/catalog/sec_1/mirrors",
-        json={"buzzheavier_url": "https://buzzheavier.com/abc", "gofile_url": "https://gofile.io/d/xyz"},
+        json={"transferit_url": "https://transfer.it/t/ValidLink123", "gofile_url": "https://gofile.io/d/xyz"},
     ).status_code == 200
 
     # Symlink escape rejected

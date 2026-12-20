@@ -282,8 +282,11 @@ async function loadJobs() {
         const ytLabel = isBlocked ? "YouTube (bloqué)" : "YouTube";
         links.push(`<a class="badge bg-red-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="https://youtu.be/${esc(encodeURIComponent(j.yt_video_id))}">${ytLabel}</a>`);
       }
+      if (safeHttpUrl(j.transferit_url)) {
+        links.push(`<a class="badge bg-azure-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="${esc(safeHttpUrl(j.transferit_url))}" title="Estimation sans téléchargement (~90j, Transfer.it / MEGA)">Transfer.it (${esc(fmtMirrorCountdown(mTs, 90))})</a>`);
+      }
       if (safeHttpUrl(j.buzzheavier_url)) {
-        links.push(`<a class="badge bg-orange-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="${esc(safeHttpUrl(j.buzzheavier_url))}" title="Estimation sans téléchargement (~60j, permanent si ≥ 30 DL / 60j)">Buzzheavier (${esc(fmtMirrorCountdown(mTs, 60))})</a>`);
+        links.push(`<a class="badge bg-orange-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="${esc(safeHttpUrl(j.buzzheavier_url))}" title="Estimation sans téléchargement (~60j, ancien miroir)">Buzzheavier (${esc(fmtMirrorCountdown(mTs, 60))})</a>`);
       }
       if (safeHttpUrl(j.gofile_url)) {
         links.push(`<a class="badge bg-teal-lt text-decoration-none" target="_blank" rel="noopener noreferrer" href="${esc(safeHttpUrl(j.gofile_url))}" title="Estimation sans téléchargement (~10j d'inactivité)">Gofile (${esc(fmtMirrorCountdown(mTs, 10))})</a>`);
@@ -343,7 +346,7 @@ async function retryJob(id) {
 async function mirrorJob(id) {
   try {
     await api(`/api/jobs/${encodeURIComponent(id)}/mirror`, { method: "POST" });
-    showToast("Upload miroir Buzzheavier + Gofile lancé.");
+    showToast("Upload miroir Transfer.it + Gofile lancé.");
     loadJobs();
   } catch (e) { showToast(e.message, "error"); }
 }
@@ -717,23 +720,23 @@ async function loadRequests() {
   } catch (e) { showToast(e.message, "error"); }
 }
 
-function openMirrorModal(videoId, title, bhUrl, gfUrl) {
+function openMirrorModal(videoId, title, tiUrl, gfUrl) {
   document.getElementById("mm-video-id").value = videoId;
   document.getElementById("mirrorModalTitle").textContent = `Miroirs — ${title}`;
-  document.getElementById("mm-buzzheavier").value = bhUrl || "";
+  document.getElementById("mm-transferit").value = tiUrl || "";
   document.getElementById("mm-gofile").value = gfUrl || "";
   mirrorModalObj.show();
 }
 
 async function saveMirrorModal() {
   const vid = document.getElementById("mm-video-id").value;
-  const bh = document.getElementById("mm-buzzheavier").value.trim();
+  const ti = document.getElementById("mm-transferit").value.trim();
   const gf = document.getElementById("mm-gofile").value.trim();
   try {
     await api(`/api/catalog/${encodeURIComponent(vid)}/mirrors`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ buzzheavier_url: bh, gofile_url: gf }),
+      body: JSON.stringify({ transferit_url: ti, gofile_url: gf }),
     });
     mirrorModalObj.hide();
     showToast("Liens miroirs mis à jour dans le catalogue public.");
@@ -856,7 +859,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!Number.isFinite(reqId)) return;
     if (btn.dataset.action === "mirrors") {
       const r = cachedRequests.find(x => Number(x.id) === reqId);
-      if (r) openMirrorModal(r.yt_video_id, r.title || "", r.buzzheavier_url || "", r.gofile_url || "");
+      if (r) openMirrorModal(r.yt_video_id, r.title || "", r.transferit_url || "", r.gofile_url || "");
     } else if (btn.dataset.action === "resolve") {
       resolveRequest(reqId);
     } else if (btn.dataset.action === "delete") {

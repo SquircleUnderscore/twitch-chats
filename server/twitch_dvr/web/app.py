@@ -37,6 +37,7 @@ COLOR_RE = re.compile(r"^(#[0-9A-Fa-f]{3,6}|[a-zA-Z]{3,20})$")
 DURATION_RE = re.compile(r"^\d+[hms]$")
 ALLOWED_PLATFORMS = ("twitch", "kick")
 TWITCH_VOD_URL_RE = re.compile(r"^https://(?:(?:www|m)\.)?twitch\.tv/videos/\d+(?:[/?#].*)?$", re.I)
+TRANSFERIT_URL_RE = re.compile(r"^https://transfer\.it/t/[A-Za-z0-9_-]{6,32}/?$", re.I)
 BUZZHEAVIER_URL_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)?buzzheavier\.com/\S+$", re.I)
 GOFILE_URL_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)?gofile\.io/\S+$", re.I)
 MAX_BG_UPLOAD_BYTES = 15 * 1024 * 1024
@@ -84,6 +85,7 @@ class StreamerUpdate(BaseModel):
 
 
 class CatalogMirrorsUpdate(BaseModel):
+    transferit_url: Optional[str] = None
     buzzheavier_url: Optional[str] = None
     gofile_url: Optional[str] = None
 
@@ -281,7 +283,7 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                     f"https://github.com/{github_repo}/releases/download/"
                     f"{urllib.parse.quote(tag, safe='')}/{urllib.parse.quote(filename, safe='')}"
                 )
-            if (j.get("buzzheavier_url") or j.get("gofile_url")) and not j.get("mirrored_at"):
+            if (j.get("transferit_url") or j.get("buzzheavier_url") or j.get("gofile_url")) and not j.get("mirrored_at"):
                 j["mirrored_at"] = j.get("finished_at") or j.get("updated_at") or j.get("created_at")
         return {"jobs": jobs, "counts": db.get_job_counts()}
 
@@ -830,15 +832,19 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         body: CatalogMirrorsUpdate,
         _auth: bool = Depends(require_auth),
     ):
+        ti = body.transferit_url.strip() if body.transferit_url is not None else None
         bh = body.buzzheavier_url.strip() if body.buzzheavier_url is not None else None
         gf = body.gofile_url.strip() if body.gofile_url is not None else None
+        if ti and not TRANSFERIT_URL_RE.match(ti):
+            raise HTTPException(status_code=400, detail="URL Transfer.it invalide")
         if bh and not BUZZHEAVIER_URL_RE.match(bh):
             raise HTTPException(status_code=400, detail="URL Buzzheavier invalide")
         if gf and not GOFILE_URL_RE.match(gf):
             raise HTTPException(status_code=400, detail="URL Gofile invalide")
-        mirrored_at = time.time() if (bh or gf) else None
+        mirrored_at = time.time() if (ti or bh or gf) else None
         updated = db.update_vod_mirrors(
             yt_video_id,
+            transferit_url=ti,
             buzzheavier_url=bh,
             gofile_url=gf,
             mirrored_at=mirrored_at,

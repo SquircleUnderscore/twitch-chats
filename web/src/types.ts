@@ -15,7 +15,8 @@ export interface VodEntry {
   thumbnail_url: string
   is_blocked: boolean
   block_reason: string
-  buzzheavier_url: string
+  transferit_url?: string
+  buzzheavier_url?: string
   gofile_url: string
   mirrored_at: number | null
   chat_gh_url: string

@@ -166,6 +166,10 @@ function renderVods(data) {
     } else {
       links.push(`<a class="pill-link pill-yt" href="${esc(v.yt_url)}" target="_blank" rel="noopener">YouTube</a>`);
     }
+    if (v.transferit_url) {
+      const cd = fmtCountdown(v.transferit_days_left);
+      links.push(`<a class="pill-link pill-ti" href="${esc(v.transferit_url)}" target="_blank" rel="noopener" title="Miroir Transfer.it (estimation sans téléchargement)">Transfer.it${cd ? ` (${esc(cd)})` : ""}</a>`);
+    }
     if (v.buzzheavier_url) {
       const cd = fmtCountdown(v.buzzheavier_days_left);
       links.push(`<a class="pill-link pill-bh" href="${esc(v.buzzheavier_url)}" target="_blank" rel="noopener" title="Miroir Buzzheavier (estimation sans téléchargement)">Buzzheavier${cd ? ` (${esc(cd)})` : ""}</a>`);
@@ -183,7 +187,7 @@ function renderVods(data) {
     const titleAttr = esc(v.title);
     const streamerAttr = esc(v.streamer);
     const reasonDef = v.is_blocked
-      ? (v.buzzheavier_url || v.gofile_url ? "mirror_expired" : "blocked_no_mirror")
+      ? (v.transferit_url || v.buzzheavier_url || v.gofile_url ? "mirror_expired" : "blocked_no_mirror")
       : "other";
 
     if (v.has_open_request) {

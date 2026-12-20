@@ -910,20 +910,20 @@ def _handle_copyright_check(job, cfg, db, notifier):
     if state == "blocked":
         job["copyright_status"] = f"blocked ({reason})"
         mirrors = upload_to_mirrors(opt_file, cfg, streamer, raw_title, video_id, chat_gh_ref=chat_gh_ref)
-        bh_url = mirrors["buzzheavier"]
-        gf_url = mirrors["gofile"]
-        job["buzzheavier_url"] = bh_url
+        ti_url = mirrors.get("transferit")
+        gf_url = mirrors.get("gofile")
+        job["transferit_url"] = ti_url
         job["gofile_url"] = gf_url
 
         links_lines = [
             f"**YouTubeBlocked** : https://youtu.be/{video_id}",
-            f"**Buzzheavier** : {bh_url or 'échec'}",
+            f"**Transfer.it** : {ti_url or 'échec'}",
             f"**Gofile** : {gf_url or 'échec'}",
         ]
         if chat_gh_ref:
             links_lines.append(f"**Chat** : [TwChat:{chat_gh_ref}]")
 
-        if bh_url or gf_url:
+        if ti_url or gf_url:
             job["mirrored_at"] = time.time()
             msg = (
                 f"La VOD « {raw_title} » a été bloquée sur YouTube ({reason}).\n"
@@ -944,7 +944,7 @@ def _handle_copyright_check(job, cfg, db, notifier):
         else:
             msg = (
                 f"La VOD « {raw_title} » a été bloquée sur YouTube ({reason}), "
-                f"et les uploads miroirs Buzzheavier et Gofile ont tous les deux échoué. "
+                f"et les uploads miroirs Transfer.it et Gofile ont tous les deux échoué. "
                 f"J'ai gardé la vidéo locale ({opt_file}) et mis le job en échec."
             )
             notifier.notify_error(
@@ -977,7 +977,7 @@ def _handle_copyright_check(job, cfg, db, notifier):
 
 
 def _handle_force_mirror(job, cfg, db, notifier):
-    """Manually triggered mirror upload (Buzzheavier + Gofile) from the web admin panel."""
+    """Manually triggered mirror upload (Transfer.it + Gofile) from the web admin panel."""
     streamer = job["streamer"]
     opt_file = job.get("opt_file", "")
     video_id = job.get("yt_video_id", "")
@@ -989,9 +989,9 @@ def _handle_force_mirror(job, cfg, db, notifier):
         return
 
     mirrors = upload_to_mirrors(opt_file, cfg, streamer, raw_title, video_id, chat_gh_ref=chat_gh_ref)
-    job["buzzheavier_url"] = mirrors["buzzheavier"]
-    job["gofile_url"] = mirrors["gofile"]
-    if mirrors["buzzheavier"] or mirrors["gofile"]:
+    job["transferit_url"] = mirrors.get("transferit")
+    job["gofile_url"] = mirrors.get("gofile")
+    if job["transferit_url"] or job["gofile_url"]:
         job["mirrored_at"] = time.time()
         _safe_remove(opt_file)
         db.mark_done(job)

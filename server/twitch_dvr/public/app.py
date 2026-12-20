@@ -31,10 +31,11 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 DIST_DIR = os.path.join(BASE_DIR, "public-web", "dist")
 ALLOWED_REASONS = {
     "blocked_no_mirror": "VOD bloquée sans miroir actif",
-    "mirror_expired": "Lien Buzzheavier / Gofile expiré",
+    "mirror_expired": "Lien Transfer.it / Gofile expiré",
     "missing_chat": "Archive chat manquante",
     "other": "Autre problème",
 }
+TRANSFERIT_RETENTION_DAYS = 90
 BUZZHEAVIER_RETENTION_DAYS = 60
 GOFILE_RETENTION_DAYS = 10
 REQUEST_DEDUP_SECONDS = 21600  # 6 hours
@@ -229,13 +230,16 @@ def create_public_app(
         items = []
         for row in res["items"]:
             vid = row["yt_video_id"]
+            ti_url = (row.get("transferit_url") or "").strip()
             bh_url = (row.get("buzzheavier_url") or "").strip()
             gf_url = (row.get("gofile_url") or "").strip()
             m_ts = row.get("mirrored_at")
+            ti_days = _mirror_days_left(m_ts, TRANSFERIT_RETENTION_DAYS, now_ts) if ti_url else None
             bh_days = _mirror_days_left(m_ts, BUZZHEAVIER_RETENTION_DAYS, now_ts) if bh_url else None
             gf_days = _mirror_days_left(m_ts, GOFILE_RETENTION_DAYS, now_ts) if gf_url else None
             has_active_mirror = bool(
-                (bh_url and (bh_days is None or bh_days > 0))
+                (ti_url and (ti_days is None or ti_days > 0))
+                or (bh_url and (bh_days is None or bh_days > 0))
                 or (gf_url and (gf_days is None or gf_days > 0))
             )
             is_blocked = bool(row.get("is_blocked"))
@@ -252,6 +256,8 @@ def create_public_app(
                 "thumbnail_url": row.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
                 "is_blocked": is_blocked,
                 "block_reason": row.get("block_reason", "") if is_blocked else "",
+                "transferit_url": ti_url,
+                "transferit_days_left": ti_days,
                 "buzzheavier_url": bh_url,
                 "buzzheavier_days_left": bh_days,
                 "gofile_url": gf_url,

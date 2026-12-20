@@ -1,4 +1,4 @@
-"""GitHub Releases chat upload, YouTube copyright verification, and Buzzheavier/Gofile mirrors."""
+"""GitHub Releases chat upload, YouTube copyright verification, and Transfer.it/Gofile mirrors."""
 
 from datetime import datetime
 import json
@@ -14,6 +14,11 @@ import urllib.request
 import uuid
 
 from twitch_dvr.utils import USER_AGENT_GITHUB, sanitize_youtube_text
+
+try:
+    from transferit import Transferit
+except ImportError:
+    Transferit = None
 
 _github_release_lock = threading.Lock()
 
@@ -264,43 +269,32 @@ def check_youtube_video_status(video_id, secrets_path, token_path, block_countri
     return "unknown", f"uploadStatus={upload_status or 'inconnu'}"
 
 
-def upload_to_buzzheavier(file_path, curl_path="/usr/bin/curl"):
-    """Stream-upload a file anonymously to Buzzheavier via curl PUT."""
+def upload_to_transferit(file_path, title=None, concurrency=4, max_attempts=2):
+    """Stream-upload a file anonymously to Transfer.it (MEGA) with retries."""
     if not file_path or not os.path.exists(file_path):
         return None, "Fichier introuvable"
+    if Transferit is None:
+        return None, "Librairie transferit-py non installee"
 
-    raw_name = os.path.basename(file_path)
-    clean_name = re.sub(r"[#?&]", "_", raw_name)[:200] or "vod.mp4"
-    encoded_name = urllib.parse.quote(clean_name)
-    url = f"https://w.buzzheavier.com/{encoded_name}"
-
-    cmd = [
-        curl_path,
-        "-sS",
-        "--fail-with-body",
-        "--connect-timeout", "30",
-        "--max-time", "7200",
-        "-T", file_path,
-        url,
-    ]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=7300)
-    except Exception as e:
-        return None, str(e)
-
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout or "").strip()[:300]
-        return None, f"curl exit {res.returncode}: {detail}"
-
-    try:
-        data = json.loads(res.stdout or "{}")
-        inner = data.get("data") if isinstance(data.get("data"), dict) else data
-        file_id = inner.get("id")
-        if file_id:
-            return f"https://buzzheavier.com/{file_id}", None
-        return None, f"Reponse JSON sans id : {(res.stdout or '')[:200]}"
-    except Exception as e:
-        return None, f"Reponse JSON invalide ({e}) : {(res.stdout or '')[:200]}"
+    attempts = max(1, int(max_attempts or 1))
+    conc = max(1, int(concurrency or 4))
+    last_err = ""
+    for attempt in range(attempts):
+        try:
+            with Transferit(default_concurrency=conc) as tx:
+                res = tx.upload(file_path, title=title)
+            url = getattr(res, "url", None) if res is not None else None
+            if url and isinstance(url, str) and url.startswith("https://transfer.it/t/"):
+                return url, None
+            last_err = f"Reponse Transfer.it invalide : {url!r}"
+        except Exception as e:
+            last_err = str(e)
+        if attempt < attempts - 1:
+            logging.warning(
+                f"[Transfer.it] Tentative {attempt + 1}/{attempts} echouee ({last_err}), nouvel essai dans 10s..."
+            )
+            time.sleep(10)
+    return None, last_err or "erreur inconnue"
 
 
 def upload_to_gofile(file_path, curl_path="/usr/bin/curl"):
@@ -340,18 +334,22 @@ def upload_to_gofile(file_path, curl_path="/usr/bin/curl"):
 
 
 def upload_to_mirrors(file_path, cfg, streamer, raw_title, video_id, chat_gh_ref=None):
-    """Upload a VOD to both Buzzheavier and Gofile, log links and append mirror_links.log."""
+    """Upload a VOD to both Transfer.it and Gofile, log links and append mirror_links.log."""
     curl_path = cfg.get("curl_path", "/usr/bin/curl")
-    results = {"buzzheavier": None, "gofile": None, "errors": {}}
+    ti_concurrency = int(cfg.get("transferit_concurrency", 4))
+    clean_title = sanitize_youtube_text(raw_title, single_line=True)
+    results = {"transferit": None, "gofile": None, "errors": {}}
 
-    logging.info(f"[{streamer}] Upload miroir Buzzheavier en cours...")
-    bh_url, bh_err = upload_to_buzzheavier(file_path, curl_path=curl_path)
-    if bh_url:
-        results["buzzheavier"] = bh_url
-        logging.info(f"[{streamer}] Lien Buzzheavier : {bh_url}")
+    logging.info(f"[{streamer}] Upload miroir Transfer.it en cours...")
+    ti_url, ti_err = upload_to_transferit(
+        file_path, title=clean_title or None, concurrency=ti_concurrency
+    )
+    if ti_url:
+        results["transferit"] = ti_url
+        logging.info(f"[{streamer}] Lien Transfer.it : {ti_url}")
     else:
-        results["errors"]["buzzheavier"] = bh_err or "erreur inconnue"
-        logging.error(f"[{streamer}] Echec upload Buzzheavier : {bh_err}")
+        results["errors"]["transferit"] = ti_err or "erreur inconnue"
+        logging.error(f"[{streamer}] Echec upload Transfer.it : {ti_err}")
 
     logging.info(f"[{streamer}] Upload miroir Gofile en cours...")
     gf_url, gf_err = upload_to_gofile(file_path, curl_path=curl_path)
@@ -368,9 +366,9 @@ def upload_to_mirrors(file_path, cfg, streamer, raw_title, video_id, chat_gh_ref
     line_parts = [
         f"[{ts}]",
         f"streamer={streamer}",
-        f"title={sanitize_youtube_text(raw_title, single_line=True)}",
+        f"title={clean_title}",
         f"youtube={yt_url}",
-        f"buzzheavier={bh_url or 'FAILED'}",
+        f"transferit={ti_url or 'FAILED'}",
         f"gofile={gf_url or 'FAILED'}",
     ]
     if chat_gh_ref:

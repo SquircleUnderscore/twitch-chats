@@ -20,7 +20,7 @@ interface RequestDialogProps {
 
 const REASON_OPTIONS: { value: RequestReason; label: string }[] = [
   { value: "blocked_no_mirror", label: "VOD bloquée sans miroir actif" },
-  { value: "mirror_expired", label: "Lien Buzzheavier / Gofile expiré" },
+  { value: "mirror_expired", label: "Lien Transfer.it / Gofile expiré" },
   { value: "missing_chat", label: "Archive chat manquante" },
   { value: "other", label: "Autre problème" },
 ]
@@ -28,7 +28,7 @@ const REASON_OPTIONS: { value: RequestReason; label: string }[] = [
 function defaultReasonFor(vod: VodEntry | null): RequestReason {
   if (!vod) return "blocked_no_mirror"
   if (vod.is_blocked) {
-    return vod.buzzheavier_url || vod.gofile_url ? "mirror_expired" : "blocked_no_mirror"
+    return vod.transferit_url || vod.gofile_url || vod.buzzheavier_url ? "mirror_expired" : "blocked_no_mirror"
   }
   return "other"
 }
