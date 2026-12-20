@@ -11,11 +11,13 @@ from typing import Optional
 import urllib.parse
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from twitch_dvr.catalog_export import build_public_catalog_payload
 from twitch_dvr.config import (
+    BASE_DIR,
     DEFAULT_CONFIG_PATH,
     DEFAULT_ENV_PATH,
     ConfigStore,
@@ -25,6 +27,7 @@ from twitch_dvr.db import DVRDatabase
 from twitch_dvr.notify import DiscordNotifier
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+DIST_DIR = os.path.join(BASE_DIR, "public-web", "dist")
 ALLOWED_REASONS = {
     "blocked_no_mirror": "VOD bloquée sans miroir actif",
     "mirror_expired": "Lien Buzzheavier / Gofile expiré",
@@ -42,6 +45,8 @@ class VodRequestBody(BaseModel):
     yt_video_id: str
     reason: str = "blocked_no_mirror"
     message: Optional[str] = ""
+    streamer: Optional[str] = None
+    title: Optional[str] = None
 
 
 def _public_streamer_maps(cfg):
@@ -112,7 +117,13 @@ def create_public_app(
         )
 
     app = FastAPI(title="VOD Archive", docs_url=None, redoc_url=None, openapi_url=None)
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    dist_index = os.path.join(DIST_DIR, "index.html")
+    dist_assets = os.path.join(DIST_DIR, "assets")
+    use_dist = os.path.isfile(dist_index)
+    if use_dist and os.path.isdir(dist_assets):
+        app.mount("/assets", StaticFiles(directory=dist_assets), name="assets")
+    if os.path.isdir(STATIC_DIR):
+        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     def _get_cfg():
         config_store.reload_if_changed()
@@ -120,8 +131,15 @@ def create_public_app(
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as f:
-            return HTMLResponse(content=f.read())
+        target = dist_index if os.path.isfile(dist_index) else os.path.join(STATIC_DIR, "index.html")
+        with open(target, "r", encoding="utf-8") as f:
+            return HTMLResponse(content=f.read(), headers={"Cache-Control": "no-cache"})
+
+    @app.get("/catalog.json")
+    def catalog_json():
+        c = _get_cfg()
+        payload = build_public_catalog_payload(c, db)
+        return JSONResponse(content=payload, headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/health")
     def health():
@@ -241,6 +259,10 @@ def create_public_app(
             "per_page": res["per_page"],
             "total_pages": res["total_pages"],
         }
+
+    @app.post("/api/request")
+    def submit_vod_request_alias(body: VodRequestBody, request: Request):
+        return submit_vod_request(body, request)
 
     @app.post("/api/public/request")
     def submit_vod_request(body: VodRequestBody, request: Request):

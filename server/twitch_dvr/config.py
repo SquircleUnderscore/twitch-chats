@@ -37,6 +37,8 @@ def _normalize_config(cfg):
     cfg.setdefault("web_port", 8090)
     cfg.setdefault("public_host", "0.0.0.0")
     cfg.setdefault("public_port", 8091)
+    cfg.setdefault("publish_catalog_to_github", True)
+    cfg.setdefault("github_catalog_path", "web/public/catalog.json")
     cfg.setdefault("yt_dlp_path", "/usr/local/bin/yt-dlp")
     cfg.setdefault("curl_path", "/usr/bin/curl")
     cfg.setdefault("enable_copyright_mirror", True)

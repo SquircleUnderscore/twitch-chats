@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel
 
+from twitch_dvr.catalog_export import export_and_publish_catalog
 from twitch_dvr.config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_ENV_PATH,
@@ -373,6 +374,13 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         config_store.update(_mutate)
         if body.include_in_public_site is False:
             db.delete_vods_by_streamers([name])
+        if body.include_in_public_site is not None:
+            threading.Thread(
+                target=export_and_publish_catalog,
+                args=(_get_cfg(), db),
+                kwargs={"publish_github": True},
+                daemon=True,
+            ).start()
         return {"status": "updated", "name": name}
 
     @app.post("/api/streamers/{name}/background")
@@ -722,6 +730,11 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                     db,
                     progress_cb=lambda msg: _import_state.__setitem__("message", str(msg)),
                 )
+                try:
+                    _import_state.__setitem__("message", "Export et publication du catalogue...")
+                    export_and_publish_catalog(c, db, publish_github=True)
+                except Exception:
+                    pass
                 with _import_lock:
                     _import_state["last_result"] = res
                     _import_state["last_finished_at"] = time.time()
@@ -767,6 +780,12 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         )
         if not updated:
             raise HTTPException(status_code=404, detail="VOD introuvable dans le catalogue")
+        threading.Thread(
+            target=export_and_publish_catalog,
+            args=(_get_cfg(), db),
+            kwargs={"publish_github": True},
+            daemon=True,
+        ).start()
         return {"status": "updated", "vod": updated}
 
     @app.get("/api/requests")

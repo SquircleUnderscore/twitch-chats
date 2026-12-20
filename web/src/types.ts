@@ -1,0 +1,34 @@
+export interface StreamerInfo {
+  name: string
+  text_color: string
+  playlist_url: string
+  vod_count: number
+}
+
+export interface VodEntry {
+  yt_video_id: string
+  streamer: string
+  title: string
+  date_str: string
+  published_at: number
+  duration_seconds: number
+  thumbnail_url: string
+  is_blocked: boolean
+  block_reason: string
+  buzzheavier_url: string
+  gofile_url: string
+  mirrored_at: number | null
+  chat_gh_url: string
+}
+
+export interface CatalogData {
+  generated_at: string
+  general_playlist_url: string
+  chat_repo_url: string
+  streamers: StreamerInfo[]
+  vods: VodEntry[]
+}
+
+export type StatusFilter = "all" | "available" | "blocked" | "with_chat"
+export type SortMode = "newest" | "oldest" | "longest"
+export type RequestReason = "blocked_no_mirror" | "mirror_expired" | "missing_chat" | "other"

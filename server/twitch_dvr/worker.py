@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+from twitch_dvr.catalog_export import export_and_publish_catalog
 from twitch_dvr.chat import download_twitch_vod_chat, extract_twitch_vod_id
 from twitch_dvr.media import (
     merge_chapters_lists,
@@ -586,6 +587,7 @@ def _sync_catalog_safe(db, job, cfg):
         return
     try:
         db.sync_job_to_catalog(job)
+        export_and_publish_catalog(cfg, db, publish_github=True)
     except Exception as e:
         logging.warning(f"[{streamer}] Sync catalogue public ignoree : {e}")
 

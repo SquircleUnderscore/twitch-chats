@@ -47,6 +47,10 @@ from twitch_dvr.utils import (
     sanitize_youtube_text,
     unescape_irc_tag,
 )
+from twitch_dvr.catalog_export import (
+    build_public_catalog_payload,
+    publish_catalog_to_github,
+)
 from twitch_dvr.public.app import create_public_app
 from twitch_dvr.web.app import create_app
 from twitch_dvr.worker import _handle_copyright_check, _handle_remux, classify_youtube_error
@@ -1062,3 +1066,108 @@ def test_public_app_filters_isolation_requests_and_admin_sync(tmp_path, monkeypa
     assert db.get_vod("pub_1") is None
     st_map = {s["name"]: s for s in admin_client.get("/api/streamers").json()["streamers"]}
     assert st_map["Zawa_Prod"]["include_in_public_site"] is False
+
+
+def test_catalog_export_and_github_publish(tmp_path, monkeypatch):
+    import base64
+
+    cfg_path, env_path, root_dir = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+    cfg["streamers"]["Zawa_Prod"]["include_in_public_site"] = True
+    cfg["streamers"]["maobigschlong"]["include_in_public_site"] = False
+    cfg["publish_catalog_to_github"] = True
+    cfg["github_catalog_path"] = "web/public/catalog.json"
+    save_config(cfg, cfg_path)
+    cfg = load_config(cfg_path)
+
+    db = DVRDatabase(str(root_dir))
+    now = time.time()
+    db.upsert_vod_catalog({
+        "yt_video_id": "exp_1",
+        "streamer": "Zawa_Prod",
+        "title": "Public Export VOD",
+        "date_str": "20-12-2026",
+        "published_at": now,
+        "duration_seconds": 3600,
+        "is_blocked": True,
+        "block_reason": "Bloque FR",
+        "buzzheavier_url": "https://buzzheavier.com/xyz",
+        "gofile_url": "https://gofile.io/d/xyz",
+        "mirrored_at": now,
+        "chat_gh_ref": "chats-2026-12/exp_1.json.gz",
+    })
+    db.upsert_vod_catalog({
+        "yt_video_id": "exp_mao",
+        "streamer": "maobigschlong",
+        "title": "Hidden Export VOD",
+        "published_at": now,
+    })
+
+    payload = build_public_catalog_payload(cfg, db)
+    assert len(payload["vods"]) == 1
+    assert payload["vods"][0]["yt_video_id"] == "exp_1"
+    assert "releases/download/chats-2026-12/exp_1.json.gz" in payload["vods"][0]["chat_gh_url"]
+    assert all(s["name"] != "maobigschlong" for s in payload["streamers"])
+    raw_dump = json.dumps(payload)
+    assert "maobigschlong" not in raw_dump
+    assert str(root_dir) not in raw_dump
+
+    # Test /catalog.json and /api/request alias on public app
+    fake_notifier = FakeNotifier()
+    pub_app = create_public_app(config_path=cfg_path, env_path=env_path, notifier=fake_notifier)
+    pub_client = TestClient(pub_app)
+    cat_resp = pub_client.get("/catalog.json")
+    assert cat_resp.status_code == 200
+    assert len(cat_resp.json()["vods"]) == 1
+    req_resp = pub_client.post(
+        "/api/request",
+        json={"yt_video_id": "exp_1", "reason": "mirror_expired", "message": "alias test"},
+    )
+    assert req_resp.status_code == 200
+    assert req_resp.json()["status"] == "ok"
+    assert len(fake_notifier.events) == 1
+
+    # Mock GitHub Contents API: 1) create (404 -> PUT), 2) unchanged (same hash -> no PUT), 3) update (new VOD -> PUT with sha)
+    remote_store = {"sha": None, "content": None}
+    put_calls = []
+
+    def fake_urlopen(req, timeout=20):
+        method = req.get_method()
+        if method == "GET":
+            if remote_store["content"] is None:
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b""))
+            return FakeResp({
+                "sha": remote_store["sha"],
+                "content": base64.b64encode(remote_store["content"]).decode("ascii"),
+            })
+        if method == "PUT":
+            body = json.loads(req.data.decode("utf-8"))
+            put_calls.append(body)
+            remote_store["sha"] = f"sha_{len(put_calls)}"
+            remote_store["content"] = base64.b64decode(body["content"])
+            return FakeResp({"content": {"sha": remote_store["sha"]}})
+        raise AssertionError(f"Unexpected method {method}")
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    r1 = publish_catalog_to_github(cfg, db, token="fake_tok")
+    assert r1["status"] == "published"
+    assert len(put_calls) == 1
+    assert "sha" not in put_calls[0]
+
+    # Same data (only generated_at changes) -> unchanged, no new PUT
+    r2 = publish_catalog_to_github(cfg, db, token="fake_tok")
+    assert r2["status"] == "unchanged"
+    assert len(put_calls) == 1
+
+    # Add a new VOD -> PUT with existing sha
+    db.upsert_vod_catalog({
+        "yt_video_id": "exp_2",
+        "streamer": "Zawa_Prod",
+        "title": "Second Public VOD",
+        "published_at": now + 10,
+    })
+    r3 = publish_catalog_to_github(cfg, db, token="fake_tok")
+    assert r3["status"] == "published"
+    assert len(put_calls) == 2
+    assert put_calls[1]["sha"] == "sha_1"

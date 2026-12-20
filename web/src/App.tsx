@@ -1,0 +1,731 @@
+import { useEffect, useMemo, useRef, useState } from "react"
+import {
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Flag,
+  Moon,
+  MoreHorizontal,
+  Search,
+  SlidersHorizontal,
+  Sun,
+  X,
+} from "lucide-react"
+import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Separator } from "@/components/ui/separator"
+import { RequestDialog } from "@/components/RequestDialog"
+import { cn } from "@/lib/utils"
+import type { CatalogData, SortMode, StatusFilter, VodEntry } from "@/types"
+
+const PER_PAGE = 30
+const REQUEST_TTL_MS = 6 * 3600 * 1000
+const STORAGE_REQUESTS_KEY = "vod_requested_ids"
+const STORAGE_THEME_KEY = "vod_theme"
+const BUZZHEAVIER_RETENTION_DAYS = 60
+const GOFILE_RETENTION_DAYS = 10
+
+function formatDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec || 0))
+  if (!s) return ""
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const r = s % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`
+  return `${m}:${String(r).padStart(2, "0")}`
+}
+
+function mirrorCountdown(mirroredAt: number | null, retentionDays: number): string {
+  if (!mirroredAt) return ""
+  const expiresAt = mirroredAt + retentionDays * 86400
+  const remSec = expiresAt - Date.now() / 1000
+  if (remSec <= 0) return "expiré ?"
+  if (remSec >= 86400) return `~${Math.ceil(remSec / 86400)}j`
+  return `~${Math.max(1, Math.ceil(remSec / 3600))}h`
+}
+
+function extractYear(vod: VodEntry): string {
+  const ds = (vod.date_str || "").trim()
+  if (ds.length >= 10 && /^\d{4}$/.test(ds.slice(-4))) return ds.slice(-4)
+  if (vod.published_at > 0) {
+    return String(new Date(vod.published_at * 1000).getUTCFullYear())
+  }
+  return ""
+}
+
+function loadRequestedMap(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(STORAGE_REQUESTS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, number>
+    const now = Date.now()
+    const clean: Record<string, number> = {}
+    for (const [k, ts] of Object.entries(parsed)) {
+      if (typeof ts === "number" && now - ts < REQUEST_TTL_MS) clean[k] = ts
+    }
+    return clean
+  } catch {
+    return {}
+  }
+}
+
+export default function App() {
+  const [dark, setDark] = useState(() => {
+    const saved = localStorage.getItem(STORAGE_THEME_KEY)
+    if (saved) return saved === "dark"
+    return true
+  })
+
+  const [catalog, setCatalog] = useState<CatalogData | null>(null)
+  const [loadError, setLoadError] = useState("")
+
+  const [query, setQuery] = useState("")
+  const [streamer, setStreamer] = useState("")
+  const [status, setStatus] = useState<StatusFilter>("all")
+  const [year, setYear] = useState("")
+  const [sort, setSort] = useState<SortMode>("newest")
+  const [page, setPage] = useState(1)
+
+  const [streamerOpen, setStreamerOpen] = useState(false)
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [reqVod, setReqVod] = useState<VodEntry | null>(null)
+  const [requested, setRequested] = useState<Record<string, number>>(loadRequestedMap)
+  const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null)
+
+  const searchRef = useRef<HTMLInputElement>(null)
+  const toastTimer = useRef<number | null>(null)
+
+  function showToast(text: string, error = false) {
+    setToast({ text, error })
+    if (toastTimer.current) window.clearTimeout(toastTimer.current)
+    toastTimer.current = window.setTimeout(() => setToast(null), 3500)
+  }
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", dark)
+    localStorage.setItem(STORAGE_THEME_KEY, dark ? "dark" : "light")
+  }, [dark])
+
+  useEffect(() => {
+    fetch("/catalog.json", { cache: "no-cache" })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return res.json() as Promise<CatalogData>
+      })
+      .then((data) => setCatalog(data))
+      .catch(() => setLoadError("Impossible de charger le catalogue."))
+  }, [])
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const tag = (document.activeElement?.tagName || "").toUpperCase()
+      if (e.key === "/" && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+        e.preventDefault()
+        searchRef.current?.focus()
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [])
+
+  const availableYears = useMemo(() => {
+    const yrs = new Set<string>()
+    for (const v of catalog?.vods || []) {
+      const y = extractYear(v)
+      if (y) yrs.add(y)
+    }
+    return Array.from(yrs).sort((a, b) => b.localeCompare(a))
+  }, [catalog])
+
+  const filteredVods = useMemo(() => {
+    const source = catalog?.vods || []
+    const tokens = query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean)
+
+    const out = source.filter((v) => {
+      if (streamer && v.streamer.toLowerCase() !== streamer.toLowerCase()) return false
+      if (status === "available" && v.is_blocked) return false
+      if (status === "blocked" && !v.is_blocked) return false
+      if (status === "with_chat" && !v.chat_gh_url) return false
+      if (year && extractYear(v) !== year) return false
+      if (tokens.length > 0) {
+        const hay = `${v.title} ${v.streamer} ${v.date_str}`.toLowerCase()
+        for (const tok of tokens) {
+          if (!hay.includes(tok)) return false
+        }
+      }
+      return true
+    })
+
+    if (sort === "oldest") {
+      return [...out].sort((a, b) => a.published_at - b.published_at)
+    }
+    if (sort === "longest") {
+      return [...out].sort((a, b) => b.duration_seconds - a.duration_seconds || b.published_at - a.published_at)
+    }
+    return [...out].sort((a, b) => b.published_at - a.published_at)
+  }, [catalog, query, streamer, status, year, sort])
+
+  const totalPages = Math.max(1, Math.ceil(filteredVods.length / PER_PAGE))
+  const safePage = Math.min(page, totalPages)
+  const pageItems = useMemo(() => {
+    const start = (safePage - 1) * PER_PAGE
+    return filteredVods.slice(start, start + PER_PAGE)
+  }, [filteredVods, safePage])
+
+  const activeFilterCount =
+    (status !== "all" ? 1 : 0) + (year !== "" ? 1 : 0) + (sort !== "newest" ? 1 : 0)
+  const hasAnyFilter = Boolean(query.trim() || streamer || activeFilterCount > 0)
+
+  function resetAll() {
+    setQuery("")
+    setStreamer("")
+    setStatus("all")
+    setYear("")
+    setSort("newest")
+    setPage(1)
+  }
+
+  function markRequested(videoId: string) {
+    const next = { ...requested, [videoId]: Date.now() }
+    setRequested(next)
+    try {
+      localStorage.setItem(STORAGE_REQUESTS_KEY, JSON.stringify(next))
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  async function copyLink(url: string) {
+    try {
+      await navigator.clipboard.writeText(url)
+      showToast("Lien copié.")
+    } catch {
+      showToast("Impossible de copier le lien.", true)
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-background text-foreground">
+      {/* Slim header */}
+      <header className="sticky top-0 z-40 border-b border-border bg-background/90 backdrop-blur">
+        <div className="mx-auto flex h-12 max-w-5xl items-center justify-between px-4">
+          <button
+            type="button"
+            onClick={resetAll}
+            className="text-sm font-semibold tracking-tight text-foreground transition-opacity hover:opacity-80"
+          >
+            VOD Archive
+          </button>
+
+          <nav className="flex items-center gap-1">
+            {catalog?.general_playlist_url && (
+              <a
+                href={catalog.general_playlist_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+              >
+                Playlist
+              </a>
+            )}
+            {catalog?.chat_repo_url && (
+              <a
+                href={catalog.chat_repo_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+              >
+                Script Chat
+              </a>
+            )}
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setDark((d) => !d)}
+              aria-label="Basculer thème"
+              title={dark ? "Mode clair" : "Mode sombre"}
+              className="ml-1 text-muted-foreground hover:text-foreground"
+            >
+              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+          </nav>
+        </div>
+      </header>
+
+      {/* Main */}
+      <main className="mx-auto max-w-5xl px-4 py-5">
+        {/* Single unified search bar with inline filters */}
+        <div className="mb-4 flex h-10 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 focus-within:ring-1 focus-within:ring-ring">
+          <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <input
+            ref={searchRef}
+            type="text"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value)
+              setPage(1)
+            }}
+            placeholder="Rechercher un titre, un streamer, une date..."
+            className="h-full min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+          />
+
+          {hasAnyFilter && (
+            <button
+              type="button"
+              onClick={resetAll}
+              aria-label="Effacer les filtres"
+              title="Tout effacer"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          <Separator orientation="vertical" className="mx-0.5 h-5" />
+
+          {/* Inline Streamer Popover */}
+          <Popover open={streamerOpen} onOpenChange={setStreamerOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className={cn(
+                  "h-7 gap-1 px-2 text-xs font-normal",
+                  streamer ? "text-foreground" : "text-muted-foreground"
+                )}
+              >
+                <span className="max-w-[96px] truncate">{streamer || "Streamer"}</span>
+                <ChevronDown className="h-3.5 w-3.5 opacity-60" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-56 p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setStreamer("")
+                  setPage(1)
+                  setStreamerOpen(false)
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-xs hover:bg-accent",
+                  streamer === "" && "bg-accent font-medium"
+                )}
+              >
+                <span className="flex items-center gap-2">
+                  <Check className={cn("h-3.5 w-3.5", streamer === "" ? "opacity-100" : "opacity-0")} />
+                  Tous
+                </span>
+                <span className="tabular-nums text-muted-foreground">
+                  {catalog?.vods.length ?? 0}
+                </span>
+              </button>
+              <Separator className="my-1" />
+              {(catalog?.streamers || []).map((s) => (
+                <button
+                  key={s.name}
+                  type="button"
+                  onClick={() => {
+                    setStreamer(s.name)
+                    setPage(1)
+                    setStreamerOpen(false)
+                  }}
+                  className={cn(
+                    "flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-xs hover:bg-accent",
+                    streamer === s.name && "bg-accent font-medium"
+                  )}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Check
+                      className={cn(
+                        "h-3.5 w-3.5 shrink-0",
+                        streamer === s.name ? "opacity-100" : "opacity-0"
+                      )}
+                    />
+                    <span className="truncate">{s.name}</span>
+                  </span>
+                  <span className="ml-2 tabular-nums text-muted-foreground">{s.vod_count}</span>
+                </button>
+              ))}
+            </PopoverContent>
+          </Popover>
+
+          {/* Inline Filters Popover */}
+          <Popover open={filtersOpen} onOpenChange={setFiltersOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className={cn(
+                  "h-7 gap-1 px-2 text-xs font-normal",
+                  activeFilterCount > 0 ? "text-foreground" : "text-muted-foreground"
+                )}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Filtres</span>
+                {activeFilterCount > 0 && (
+                  <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-sm bg-secondary px-1 text-[10px] font-medium tabular-nums text-secondary-foreground">
+                    {activeFilterCount}
+                  </span>
+                )}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-64 space-y-3 p-3">
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-medium text-muted-foreground">Statut</span>
+                <div className="grid grid-cols-2 gap-1">
+                  {(
+                    [
+                      ["all", "Toutes"],
+                      ["available", "Disponibles"],
+                      ["blocked", "Bloquées"],
+                      ["with_chat", "Avec chat"],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => {
+                        setStatus(val)
+                        setPage(1)
+                      }}
+                      className={cn(
+                        "rounded-md border px-2 py-1 text-left text-xs transition-colors",
+                        status === val
+                          ? "border-primary bg-secondary font-medium text-foreground"
+                          : "border-border text-muted-foreground hover:bg-accent hover:text-foreground"
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {availableYears.length > 0 && (
+                <div className="space-y-1.5">
+                  <label htmlFor="flt-year" className="text-[11px] font-medium text-muted-foreground">
+                    Année
+                  </label>
+                  <select
+                    id="flt-year"
+                    value={year}
+                    onChange={(e) => {
+                      setYear(e.target.value)
+                      setPage(1)
+                    }}
+                    className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <option value="">Toutes</option>
+                    {availableYears.map((y) => (
+                      <option key={y} value={y}>
+                        {y}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label htmlFor="flt-sort" className="text-[11px] font-medium text-muted-foreground">
+                  Tri
+                </label>
+                <select
+                  id="flt-sort"
+                  value={sort}
+                  onChange={(e) => {
+                    setSort(e.target.value as SortMode)
+                    setPage(1)
+                  }}
+                  className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <option value="newest">Plus récentes</option>
+                  <option value="oldest">Plus anciennes</option>
+                  <option value="longest">Plus longues</option>
+                </select>
+              </div>
+
+              {activeFilterCount > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="w-full justify-center text-xs text-muted-foreground"
+                  onClick={() => {
+                    setStatus("all")
+                    setYear("")
+                    setSort("newest")
+                    setPage(1)
+                  }}
+                >
+                  Réinitialiser les filtres
+                </Button>
+              )}
+            </PopoverContent>
+          </Popover>
+        </div>
+
+        {/* List-only compact data table */}
+        {loadError ? (
+          <div className="rounded-lg border border-border px-4 py-12 text-center text-sm text-muted-foreground">
+            {loadError}
+          </div>
+        ) : !catalog ? (
+          <div className="divide-y divide-border rounded-lg border border-border bg-card">
+            {Array.from({ length: 8 }).map((_, i) => (
+              <div key={i} className="flex items-center gap-3.5 px-3.5 py-2.5">
+                <div className="aspect-video w-28 shrink-0 animate-pulse rounded bg-muted sm:w-32" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted" />
+                  <div className="h-3 w-1/3 animate-pulse rounded bg-muted" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : pageItems.length === 0 ? (
+          <div className="rounded-lg border border-border px-4 py-12 text-center">
+            <p className="text-sm text-muted-foreground">Aucune VOD ne correspond à ta recherche.</p>
+            {hasAnyFilter && (
+              <Button variant="outline" size="sm" className="mt-3" onClick={resetAll}>
+                Réinitialiser
+              </Button>
+            )}
+          </div>
+        ) : (
+          <div className="divide-y divide-border rounded-lg border border-border bg-card">
+            {pageItems.map((vod) => {
+              const ytUrl = `https://youtu.be/${vod.yt_video_id}`
+              const dur = formatDuration(vod.duration_seconds)
+              const bhCd = vod.buzzheavier_url
+                ? mirrorCountdown(vod.mirrored_at, BUZZHEAVIER_RETENTION_DAYS)
+                : ""
+              const gfCd = vod.gofile_url
+                ? mirrorCountdown(vod.mirrored_at, GOFILE_RETENTION_DAYS)
+                : ""
+              const isRequested = Boolean(requested[vod.yt_video_id])
+
+              return (
+                <div
+                  key={vod.yt_video_id}
+                  className="flex flex-col gap-2.5 px-3.5 py-2.5 transition-colors hover:bg-muted/40 sm:flex-row sm:items-center sm:gap-4"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                    <a
+                      href={ytUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="relative aspect-video w-28 shrink-0 overflow-hidden rounded border border-border/60 bg-muted sm:w-32"
+                    >
+                      <img
+                        src={vod.thumbnail_url}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        className="h-full w-full object-cover"
+                      />
+                      {dur && (
+                        <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1 py-0.5 text-[10px] font-medium leading-none tabular-nums text-zinc-100">
+                          {dur}
+                        </span>
+                      )}
+                    </a>
+
+                    <div className="min-w-0 flex-1">
+                      <a
+                        href={ytUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="line-clamp-2 text-sm font-medium leading-snug text-foreground hover:underline sm:line-clamp-1"
+                        title={vod.title}
+                      >
+                        {vod.title}
+                      </a>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+                        <span className="font-medium text-foreground/80">{vod.streamer}</span>
+                        {vod.date_str && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">{vod.date_str}</span>
+                          </>
+                        )}
+                        {vod.is_blocked && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-destructive">Bloqué</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Uniform monochrome actions */}
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:flex-nowrap">
+                    {!vod.is_blocked && (
+                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                        <a href={ytUrl} target="_blank" rel="noopener noreferrer">
+                          YouTube
+                        </a>
+                      </Button>
+                    )}
+
+                    {vod.is_blocked && vod.buzzheavier_url && (
+                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                        <a href={vod.buzzheavier_url} target="_blank" rel="noopener noreferrer">
+                          Buzzheavier
+                          {bhCd && (
+                            <span className="ml-0.5 tabular-nums text-muted-foreground">{bhCd}</span>
+                          )}
+                        </a>
+                      </Button>
+                    )}
+
+                    {vod.is_blocked && vod.gofile_url && (
+                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                        <a href={vod.gofile_url} target="_blank" rel="noopener noreferrer">
+                          Gofile
+                          {gfCd && (
+                            <span className="ml-0.5 tabular-nums text-muted-foreground">{gfCd}</span>
+                          )}
+                        </a>
+                      </Button>
+                    )}
+
+                    {vod.chat_gh_url && (
+                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                        <a href={vod.chat_gh_url} target="_blank" rel="noopener noreferrer">
+                          Chat
+                        </a>
+                      </Button>
+                    )}
+
+                    {vod.is_blocked && (
+                      <Button
+                        variant={isRequested ? "ghost" : "secondary"}
+                        size="sm"
+                        disabled={isRequested}
+                        onClick={() => setReqVod(vod)}
+                        className="font-normal"
+                      >
+                        {isRequested ? "Demandé" : "Request"}
+                      </Button>
+                    )}
+
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label="Plus d'options"
+                          className="text-muted-foreground"
+                        >
+                          <MoreHorizontal className="h-4 w-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem asChild>
+                          <a href={ytUrl} target="_blank" rel="noopener noreferrer">
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            Ouvrir sur YouTube
+                          </a>
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onSelect={() => copyLink(ytUrl)}>
+                          <Copy className="h-3.5 w-3.5" />
+                          Copier le lien
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={isRequested}
+                          onSelect={() => setReqVod(vod)}
+                        >
+                          <Flag className="h-3.5 w-3.5" />
+                          {isRequested ? "Déjà signalé" : "Signaler un problème"}
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {/* Minimalist footer / pagination */}
+        {catalog && filteredVods.length > 0 && (
+          <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span className="tabular-nums">
+              {filteredVods.length.toLocaleString("fr-FR")}{" "}
+              {filteredVods.length > 1 ? "VODs" : "VOD"}
+            </span>
+            {totalPages > 1 && (
+              <div className="flex items-center gap-2">
+                <span className="tabular-nums">
+                  Page {safePage} / {totalPages}
+                </span>
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  disabled={safePage <= 1}
+                  onClick={() => {
+                    setPage((p) => Math.max(1, p - 1))
+                    window.scrollTo({ top: 0, behavior: "smooth" })
+                  }}
+                  aria-label="Page précédente"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  disabled={safePage >= totalPages}
+                  onClick={() => {
+                    setPage((p) => Math.min(totalPages, p + 1))
+                    window.scrollTo({ top: 0, behavior: "smooth" })
+                  }}
+                  aria-label="Page suivante"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            )}
+          </footer>
+        )}
+      </main>
+
+      <RequestDialog
+        vod={reqVod}
+        open={Boolean(reqVod)}
+        onOpenChange={(open) => {
+          if (!open) setReqVod(null)
+        }}
+        onSubmitted={(vid, msg) => {
+          markRequested(vid)
+          showToast(msg)
+        }}
+        onError={(msg) => showToast(msg, true)}
+      />
+
+      {toast && (
+        <div
+          className={cn(
+            "fixed bottom-4 right-4 z-50 rounded-md border px-3.5 py-2 text-xs shadow-md",
+            toast.error
+              ? "border-destructive/40 bg-background text-destructive"
+              : "border-border bg-background text-foreground"
+          )}
+        >
+          {toast.text}
+        </div>
+      )}
+    </div>
+  )
+}
