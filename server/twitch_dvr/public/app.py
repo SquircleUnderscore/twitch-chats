@@ -139,6 +139,7 @@ def create_public_app(
     def catalog_json():
         c = _get_cfg()
         payload = build_public_catalog_payload(c, db)
+        payload["open_request_ids"] = sorted(db.get_open_request_video_ids())
         return JSONResponse(content=payload, headers={"Cache-Control": "no-cache"})
 
     @app.get("/api/health")

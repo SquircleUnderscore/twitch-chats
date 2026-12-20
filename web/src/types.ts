@@ -27,6 +27,7 @@ export interface CatalogData {
   chat_repo_url: string
   streamers: StreamerInfo[]
   vods: VodEntry[]
+  open_request_ids?: string[]
 }
 
 export type StatusFilter = "all" | "available" | "blocked" | "with_chat"

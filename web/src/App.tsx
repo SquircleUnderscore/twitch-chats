@@ -28,7 +28,6 @@ import { cn } from "@/lib/utils"
 import type { CatalogData, SortMode, StatusFilter, VodEntry } from "@/types"
 
 const PER_PAGE = 30
-const REQUEST_TTL_MS = 6 * 3600 * 1000
 const STORAGE_REQUESTS_KEY = "vod_requested_ids"
 const STORAGE_THEME_KEY = "vod_theme"
 const BUZZHEAVIER_RETENTION_DAYS = 60
@@ -62,22 +61,6 @@ function extractYear(vod: VodEntry): string {
   return ""
 }
 
-function loadRequestedMap(): Record<string, number> {
-  try {
-    const raw = localStorage.getItem(STORAGE_REQUESTS_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw) as Record<string, number>
-    const now = Date.now()
-    const clean: Record<string, number> = {}
-    for (const [k, ts] of Object.entries(parsed)) {
-      if (typeof ts === "number" && now - ts < REQUEST_TTL_MS) clean[k] = ts
-    }
-    return clean
-  } catch {
-    return {}
-  }
-}
-
 export default function App() {
   const [dark, setDark] = useState(() => {
     const saved = localStorage.getItem(STORAGE_THEME_KEY)
@@ -98,7 +81,7 @@ export default function App() {
   const [streamerOpen, setStreamerOpen] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [reqVod, setReqVod] = useState<VodEntry | null>(null)
-  const [requested, setRequested] = useState<Record<string, number>>(loadRequestedMap)
+  const [sessionRequested, setSessionRequested] = useState<Set<string>>(() => new Set())
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null)
 
   const searchRef = useRef<HTMLInputElement>(null)
@@ -115,14 +98,29 @@ export default function App() {
     localStorage.setItem(STORAGE_THEME_KEY, dark ? "dark" : "light")
   }, [dark])
 
-  useEffect(() => {
+  function fetchCatalog() {
     fetch("/catalog.json", { cache: "no-cache" })
       .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         return res.json() as Promise<CatalogData>
       })
-      .then((data) => setCatalog(data))
+      .then((data) => {
+        setCatalog(data)
+        setLoadError("")
+      })
       .catch(() => setLoadError("Impossible de charger le catalogue."))
+  }
+
+  useEffect(() => {
+    try {
+      localStorage.removeItem(STORAGE_REQUESTS_KEY)
+    } catch {
+      // ignore storage errors
+    }
+    fetchCatalog()
+    const onFocus = () => fetchCatalog()
+    window.addEventListener("focus", onFocus)
+    return () => window.removeEventListener("focus", onFocus)
   }, [])
 
   useEffect(() => {
@@ -198,14 +196,23 @@ export default function App() {
     setPage(1)
   }
 
-  function markRequested(videoId: string) {
-    const next = { ...requested, [videoId]: Date.now() }
-    setRequested(next)
-    try {
-      localStorage.setItem(STORAGE_REQUESTS_KEY, JSON.stringify(next))
-    } catch {
-      // ignore storage errors
+  const openRequestedIds = useMemo(() => {
+    if (Array.isArray(catalog?.open_request_ids)) {
+      return new Set(catalog.open_request_ids)
     }
+    return sessionRequested
+  }, [catalog, sessionRequested])
+
+  function markRequested(videoId: string) {
+    if (Array.isArray(catalog?.open_request_ids)) {
+      fetchCatalog()
+      return
+    }
+    setSessionRequested((prev) => {
+      const next = new Set(prev)
+      next.add(videoId)
+      return next
+    })
   }
 
   async function copyLink(url: string) {
@@ -513,7 +520,7 @@ export default function App() {
               const gfCd = vod.gofile_url
                 ? mirrorCountdown(vod.mirrored_at, GOFILE_RETENTION_DAYS)
                 : ""
-              const isRequested = Boolean(requested[vod.yt_video_id])
+              const isRequested = openRequestedIds.has(vod.yt_video_id)
 
               return (
                 <div
@@ -609,18 +616,6 @@ export default function App() {
                       </Button>
                     )}
 
-                    {vod.is_blocked && (
-                      <Button
-                        variant={isRequested ? "ghost" : "secondary"}
-                        size="sm"
-                        disabled={isRequested}
-                        onClick={() => setReqVod(vod)}
-                        className="font-normal"
-                      >
-                        {isRequested ? "Demandé" : "Request"}
-                      </Button>
-                    )}
-
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button
@@ -648,7 +643,7 @@ export default function App() {
                           onSelect={() => setReqVod(vod)}
                         >
                           <Flag className="h-3.5 w-3.5" />
-                          {isRequested ? "Déjà signalé" : "Signaler un problème"}
+                          {isRequested ? "Demande déjà envoyée" : "Request / Signaler"}
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>

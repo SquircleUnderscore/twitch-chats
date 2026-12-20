@@ -1119,6 +1119,7 @@ def test_catalog_export_and_github_publish(tmp_path, monkeypatch):
     cat_resp = pub_client.get("/catalog.json")
     assert cat_resp.status_code == 200
     assert len(cat_resp.json()["vods"]) == 1
+    assert cat_resp.json()["open_request_ids"] == []
     req_resp = pub_client.post(
         "/api/request",
         json={"yt_video_id": "exp_1", "reason": "mirror_expired", "message": "alias test"},
@@ -1126,6 +1127,11 @@ def test_catalog_export_and_github_publish(tmp_path, monkeypatch):
     assert req_resp.status_code == 200
     assert req_resp.json()["status"] == "ok"
     assert len(fake_notifier.events) == 1
+    assert pub_client.get("/catalog.json").json()["open_request_ids"] == ["exp_1"]
+    reqs_open = db.list_vod_requests(status="open")
+    assert len(reqs_open) == 1
+    assert db.delete_vod_request(reqs_open[0]["id"]) is True
+    assert pub_client.get("/catalog.json").json()["open_request_ids"] == []
 
     # Mock GitHub Contents API: 1) create (404 -> PUT), 2) unchanged (same hash -> no PUT), 3) update (new VOD -> PUT with sha)
     remote_store = {"sha": None, "content": None}
