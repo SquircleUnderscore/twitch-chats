@@ -564,8 +564,15 @@
         <div class="modal-body">
           <input type="hidden" id="sm-mode" value="create" />
           <div class="mb-2">
-            <label class="form-label">Login Twitch</label>
+            <label class="form-label">Login (Twitch / Kick)</label>
             <input type="text" id="sm-name" class="form-control" placeholder="ex. Zawa_Prod" />
+          </div>
+          <div class="mb-2">
+            <label class="form-label">Plateforme</label>
+            <select id="sm-platform" class="form-select">
+              <option value="twitch">Twitch</option>
+              <option value="kick">Kick</option>
+            </select>
           </div>
           <div class="mb-2">
             <label class="form-label">ID Playlist YouTube</label>

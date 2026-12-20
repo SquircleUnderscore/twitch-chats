@@ -223,8 +223,9 @@ async function loadOverview() {
         ? `${s.ad_breaks} pub(s) (${Math.round(s.ad_paused_seconds)}s)`
         : `<span class="text-secondary">0</span>`;
 
+      const platBadge = s.platform === "kick" ? `<span class="badge bg-green-lt ms-1">Kick</span>` : "";
       return `<tr>
-        <td><span class="color-dot me-2" style="background:${esc(s.text_color)}"></span><strong>${esc(s.name)}</strong></td>
+        <td><span class="color-dot me-2" style="background:${esc(s.text_color)}"></span><strong>${esc(s.name)}</strong>${platBadge}</td>
         <td>${badge}</td>
         <td>${titleCell}</td>
         <td>${recCell}</td>
@@ -383,7 +384,7 @@ async function loadStreamers() {
           <div class="card-body">
             ${bgImg}
             <div class="d-flex justify-content-between align-items-center mb-1">
-              <h4 class="mb-0"><span class="color-dot me-2" style="background:${esc(s.text_color)}"></span>${esc(s.name)}</h4>
+              <h4 class="mb-0"><span class="color-dot me-2" style="background:${esc(s.text_color)}"></span>${esc(s.name)}${s.platform === "kick" ? `<span class="badge bg-green-lt ms-1">Kick</span>` : ""}</h4>
               ${statusBadge}
             </div>
             <div class="text-secondary small mb-2">
@@ -409,6 +410,7 @@ function openAddStreamerModal() {
   const nameEl = document.getElementById("sm-name");
   nameEl.value = "";
   nameEl.disabled = false;
+  document.getElementById("sm-platform").value = "twitch";
   document.getElementById("sm-playlist").value = "";
   document.getElementById("sm-color").value = "#FFFFFF";
   document.getElementById("sm-color-picker").value = "#ffffff";
@@ -431,6 +433,7 @@ function openEditStreamerModal(name) {
   const nameEl = document.getElementById("sm-name");
   nameEl.value = s.name;
   nameEl.disabled = true;
+  document.getElementById("sm-platform").value = s.platform || "twitch";
   document.getElementById("sm-playlist").value = s.playlist_id || "";
   document.getElementById("sm-color").value = s.text_color || "white";
   if (/^#[0-9a-fA-F]{6}$/.test(s.text_color || "")) {
@@ -449,6 +452,7 @@ function openEditStreamerModal(name) {
 async function saveStreamerModal() {
   const mode = document.getElementById("sm-mode").value;
   const name = document.getElementById("sm-name").value.trim();
+  const platform = document.getElementById("sm-platform").value;
   const playlist_id = document.getElementById("sm-playlist").value.trim();
   const text_color = document.getElementById("sm-color").value.trim();
   const bg_darken = parseFloat(document.getElementById("sm-darken").value || "0.5");
@@ -464,7 +468,7 @@ async function saveStreamerModal() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name, playlist_id, text_color, bg_darken, enabled,
+          name, platform, playlist_id, text_color, bg_darken, enabled,
           include_in_general_playlist, include_in_description, include_in_public_site,
           create_white_bg: document.getElementById("sm-white-bg").checked,
         }),
@@ -474,7 +478,7 @@ async function saveStreamerModal() {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          playlist_id, text_color, bg_darken, enabled,
+          platform, playlist_id, text_color, bg_darken, enabled,
           include_in_general_playlist, include_in_description, include_in_public_site,
         }),
       });

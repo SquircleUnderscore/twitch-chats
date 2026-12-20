@@ -49,8 +49,10 @@ def _normalize_config(cfg):
     cfg.setdefault("critical_free_disk_gb", 5)
     cfg.setdefault("concat_grace_seconds", 600)
     cfg.setdefault("max_concat_total_seconds", 37800)
+    cfg.setdefault("kick_poll_interval_seconds", 45)
 
     for _streamer, scfg in cfg.get("streamers", {}).items():
+        scfg["platform"] = str(scfg.get("platform") or "twitch").strip().lower()
         scfg.setdefault("enabled", True)
         scfg.setdefault("include_in_general_playlist", True)
         scfg.setdefault("include_in_description", True)

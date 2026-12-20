@@ -32,9 +32,10 @@ from twitch_dvr.utils import _safe_remove, get_disk_stats, sanitize_filename
 from twitch_dvr.youtube_import import import_youtube_catalog
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
+STREAMER_RE = re.compile(r"^[A-Za-z0-9_-]{2,32}$")
 COLOR_RE = re.compile(r"^(#[0-9A-Fa-f]{3,6}|[a-zA-Z]{3,20})$")
 DURATION_RE = re.compile(r"^\d+[hms]$")
+ALLOWED_PLATFORMS = ("twitch", "kick")
 TWITCH_VOD_URL_RE = re.compile(r"^https://(?:(?:www|m)\.)?twitch\.tv/videos/\d+(?:[/?#].*)?$", re.I)
 BUZZHEAVIER_URL_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)?buzzheavier\.com/\S+$", re.I)
 GOFILE_URL_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)?gofile\.io/\S+$", re.I)
@@ -60,6 +61,7 @@ class SettingsUpdate(BaseModel):
 
 class StreamerCreate(BaseModel):
     name: str
+    platform: str = "twitch"
     playlist_id: str = ""
     text_color: str = "white"
     bg_darken: float = 0.5
@@ -71,6 +73,7 @@ class StreamerCreate(BaseModel):
 
 
 class StreamerUpdate(BaseModel):
+    platform: Optional[str] = None
     playlist_id: Optional[str] = None
     text_color: Optional[str] = None
     bg_darken: Optional[float] = None
@@ -222,6 +225,7 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 recording_count += 1
             streamers_rows.append({
                 "name": name,
+                "platform": str(scfg.get("platform") or "twitch").strip().lower(),
                 "enabled": bool(scfg.get("enabled", True)),
                 "text_color": scfg.get("text_color", "white"),
                 "playlist_id": scfg.get("playlist_id", ""),
@@ -326,6 +330,7 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
             bg_path = scfg.get("base_image_path", "")
             items.append({
                 "name": name,
+                "platform": str(scfg.get("platform") or "twitch").strip().lower(),
                 "playlist_id": scfg.get("playlist_id", ""),
                 "text_color": scfg.get("text_color", "white"),
                 "bg_darken": scfg.get("bg_darken", 0.5),
@@ -356,7 +361,10 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
     def create_streamer(body: StreamerCreate, _auth: bool = Depends(require_auth)):
         name = body.name.strip()
         if not STREAMER_RE.match(name):
-            raise HTTPException(status_code=400, detail="Login Twitch invalide (lettres, chiffres, _ uniquement)")
+            raise HTTPException(status_code=400, detail="Login invalide (lettres, chiffres, _ ou - uniquement)")
+        platform = (body.platform or "twitch").strip().lower()
+        if platform not in ALLOWED_PLATFORMS:
+            raise HTTPException(status_code=400, detail="Plateforme invalide (twitch ou kick)")
         if not COLOR_RE.match(body.text_color.strip()):
             raise HTTPException(status_code=400, detail="Couleur invalide (ex. #0ACEFF ou yellow)")
 
@@ -373,6 +381,7 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
 
         def _mutate(cfg_dict):
             cfg_dict.setdefault("streamers", {})[name] = {
+                "platform": platform,
                 "playlist_id": body.playlist_id.strip(),
                 "base_image": bg_filename,
                 "text_color": body.text_color.strip(),
@@ -391,11 +400,17 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         c = _get_cfg()
         if name not in c.get("streamers", {}):
             raise HTTPException(status_code=404, detail="Streamer introuvable")
+        if body.platform is not None:
+            plat_val = body.platform.strip().lower()
+            if plat_val not in ALLOWED_PLATFORMS:
+                raise HTTPException(status_code=400, detail="Plateforme invalide (twitch ou kick)")
         if body.text_color is not None and not COLOR_RE.match(body.text_color.strip()):
             raise HTTPException(status_code=400, detail="Couleur invalide")
 
         def _mutate(cfg_dict):
             sc = cfg_dict["streamers"][name]
+            if body.platform is not None:
+                sc["platform"] = body.platform.strip().lower()
             if body.playlist_id is not None:
                 sc["playlist_id"] = body.playlist_id.strip()
             if body.text_color is not None:

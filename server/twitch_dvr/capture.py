@@ -68,6 +68,8 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
     while not _should_stop():
         try:
             cfg = config_store.get()
+            scfg = cfg.get("streamers", {}).get(streamer, {})
+            is_kick = str(scfg.get("platform") or "twitch").strip().lower() == "kick"
             root_dir = cfg["root_dir"]
             streamer_dir = os.path.join(root_dir, streamer)
             os.makedirs(streamer_dir, exist_ok=True)
@@ -91,7 +93,10 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                 _wait_stop(60)
                 continue
 
-            session_title = status.get("title") or get_stream_title(streamer, shutdown_event) or "Live"
+            if is_kick:
+                session_title = status.get("title") or "Live"
+            else:
+                session_title = status.get("title") or get_stream_title(streamer, shutdown_event) or "Live"
             safe_title = sanitize_filename(session_title)
             date_str = datetime.now().strftime("%d-%m-%Y")
             file_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -123,8 +128,8 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                 seg_game = cur_status.get("game_name", "")
 
                 seg_raw_file = os.path.join(streamer_dir, f"{session_base}_seg{seg_index}.ts")
-                seg_chat_file = os.path.join(streamer_dir, f"{session_base}_seg{seg_index}_chat.vtt")
-                seg_chat_gz_file = os.path.join(streamer_dir, f"{streamer}_{file_ts}_seg{seg_index}.json.gz")
+                seg_chat_file = "" if is_kick else os.path.join(streamer_dir, f"{session_base}_seg{seg_index}_chat.vtt")
+                seg_chat_gz_file = "" if is_kick else os.path.join(streamer_dir, f"{streamer}_{file_ts}_seg{seg_index}.json.gz")
 
                 if seg_index == 1:
                     logging.info(f"[{streamer}] Live detecte : {seg_title}")
@@ -137,28 +142,43 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                 chapters_list = []
                 media_clock = StreamMediaClock()
 
-                chat_thread = threading.Thread(
-                    target=record_chat,
-                    args=(streamer, seg_chat_file, seg_chat_gz_file, seg_raw_file, stop_aux_event, enable_vtt, media_clock),
-                    daemon=True,
-                )
+                chat_thread = None
+                if not is_kick:
+                    chat_thread = threading.Thread(
+                        target=record_chat,
+                        args=(streamer, seg_chat_file, seg_chat_gz_file, seg_raw_file, stop_aux_event, enable_vtt, media_clock),
+                        daemon=True,
+                    )
                 chapters_thread = threading.Thread(
                     target=track_chapters,
                     args=(streamer, seg_raw_file, seg_title, chapters_list, stop_aux_event, chapter_poll,
                           media_clock, live_monitor, seg_game),
+                    kwargs={"allow_twitch_gql_fallback": not is_kick},
                     daemon=True,
                 )
-                chat_thread.start()
+                if chat_thread is not None:
+                    chat_thread.start()
                 chapters_thread.start()
 
-                cmd_record = [
-                    cfg["streamlink_path"],
-                    "--loglevel", "info",
-                    f"twitch.tv/{streamer}",
-                    "1080p60,1080p,best",
-                    "--stream-segmented-duration", max_hls_duration,
-                    "-o", seg_raw_file,
-                ]
+                if is_kick:
+                    cmd_record = [
+                        cfg["streamlink_path"],
+                        "--loglevel", "info",
+                        "--webbrowser=false",
+                        f"https://kick.com/{streamer}",
+                        "1080p60,1080p,best",
+                        "--stream-segmented-duration", max_hls_duration,
+                        "-o", seg_raw_file,
+                    ]
+                else:
+                    cmd_record = [
+                        cfg["streamlink_path"],
+                        "--loglevel", "info",
+                        f"twitch.tv/{streamer}",
+                        "1080p60,1080p,best",
+                        "--stream-segmented-duration", max_hls_duration,
+                        "-o", seg_raw_file,
+                    ]
                 tail_buffer = deque(maxlen=30)
                 proc = subprocess.Popen(
                     cmd_record,
@@ -220,7 +240,8 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                 pump_thread.join(timeout=5)
 
                 stop_aux_event.set()
-                chat_thread.join(timeout=15)
+                if chat_thread is not None:
+                    chat_thread.join(timeout=15)
                 chapters_thread.join(timeout=10)
 
                 if media_clock.ad_breaks > 0:
@@ -248,8 +269,8 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                     seg_dur = get_video_duration(seg_raw_file, ffprobe_path) or 0.0
                     segments.append({
                         "raw_file": seg_raw_file,
-                        "chat_file": seg_chat_file if (enable_vtt and os.path.exists(seg_chat_file)) else "",
-                        "chat_gz_file": seg_chat_gz_file if os.path.exists(seg_chat_gz_file) else "",
+                        "chat_file": seg_chat_file if (enable_vtt and seg_chat_file and os.path.exists(seg_chat_file)) else "",
+                        "chat_gz_file": seg_chat_gz_file if (seg_chat_gz_file and os.path.exists(seg_chat_gz_file)) else "",
                         "chapters_list": list(chapters_list),
                         "duration": seg_dur,
                     })
@@ -313,8 +334,8 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                     "date_str": date_str,
                     "raw_file": segments[0]["raw_file"],
                     "opt_file": opt_file,
-                    "chat_file": final_chat_file if enable_vtt else "",
-                    "chat_gz_file": final_chat_gz_file,
+                    "chat_file": final_chat_file if (enable_vtt and not is_kick) else "",
+                    "chat_gz_file": final_chat_gz_file if not is_kick else "",
                     "thumb_file": thumb_file,
                     "chapters_list": list(segments[0]["chapters_list"]),
                     "segments": segments,

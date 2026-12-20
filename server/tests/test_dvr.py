@@ -1285,3 +1285,109 @@ def test_security_hardening(tmp_path, monkeypatch):
     assert pub_ext.post("/api/request", json={"yt_video_id": "sp_2"}, headers={"X-Forwarded-For": "2.2.2.2"}).status_code == 200
     assert pub_ext.post("/api/request", json={"yt_video_id": "sp_3"}, headers={"X-Forwarded-For": "3.3.3.3"}).status_code == 200
     assert pub_ext.post("/api/request", json={"yt_video_id": "sp_4"}, headers={"X-Forwarded-For": "4.4.4.4"}).status_code == 429
+
+
+def test_kick_streamer_detection_isolation_and_description(tmp_path, monkeypatch):
+    import threading
+    from twitch_dvr.twitch_api import LiveMonitor, check_kick_live_streamlink
+
+    # 1. check_kick_live_streamlink: live, offline, error
+    def fake_run_live(cmd, capture_output=True, text=True, timeout=20):
+        assert "--webbrowser=false" in cmd
+        assert cmd[-1] == "https://kick.com/maobigchelong"
+        payload = {
+            "metadata": {"id": 42, "title": "Kick Test", "category": "Just Chatting"},
+            "streams": {"best": {"url": "https://example.com/a.m3u8"}},
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_live)
+    st_live = check_kick_live_streamlink("maobigchelong", "/home/squircle/.local/bin/streamlink")
+    assert st_live["is_live"] is True
+    assert st_live["title"] == "Kick Test"
+    assert st_live["game_name"] == "Just Chatting"
+    assert st_live["stream_id"] == "42"
+
+    def fake_run_off(cmd, capture_output=True, text=True, timeout=20):
+        return subprocess.CompletedProcess(
+            cmd, 1,
+            stdout=json.dumps({"error": "No playable streams found on this URL: https://kick.com/maobigchelong"}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run_off)
+    st_off = check_kick_live_streamlink("maobigchelong", "/home/squircle/.local/bin/streamlink")
+    assert st_off["is_live"] is False
+
+    def fake_run_err(cmd, capture_output=True, text=True, timeout=20):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404 Client Error: Not Found")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_err)
+    assert check_kick_live_streamlink("maobigchelong", "/home/squircle/.local/bin/streamlink") is None
+
+    # 2. LiveMonitor routes Twitch & Kick separately (Kick never passed to Twitch)
+    cfg_path, env_path, root_dir = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+    cfg["streamers"]["maobigschlong"]["include_in_general_playlist"] = False
+    cfg["streamers"]["maobigschlong"]["include_in_description"] = False
+    cfg["streamers"]["maobigschlong"]["include_in_public_site"] = False
+    cfg["streamers"]["maobigchelong"] = {
+        "platform": "kick",
+        "playlist_id": "PL_MAO",
+        "base_image": "mao.jpg",
+        "text_color": "#FF4DA6",
+        "bg_darken": 0.0,
+        "include_in_general_playlist": False,
+        "include_in_description": False,
+        "include_in_public_site": False,
+        "enabled": True,
+    }
+    save_config(cfg, cfg_path)
+    cfg_store = ConfigStore(cfg_path)
+    db = DVRDatabase(str(root_dir))
+    lm = LiveMonitor(
+        ["Zawa_Prod", "maobigchelong"],
+        "/home/squircle/.local/bin/streamlink",
+        25,
+        threading.Event(),
+        FakeNotifier(),
+        config_store=cfg_store,
+        db=db,
+    )
+    tw_list, kick_list = lm._split_streamers_by_platform(["Zawa_Prod", "maobigchelong"], cfg_store.get())
+    assert tw_list == ["Zawa_Prod"]
+    assert kick_list == ["maobigchelong"]
+
+    # 3. Description & public catalog isolation for Kick maobigchelong
+    cfg = load_config(cfg_path)
+    kick_desc = build_youtube_description(cfg, "Kick Live", "maobigchelong", "20-12-2026", [], None)
+    assert "flux Kick" in kick_desc
+    assert "script de R1" not in kick_desc
+    assert "# Playlists :" not in kick_desc
+    assert "PL_GEN" not in kick_desc
+    assert "PL_MAO" not in kick_desc
+
+    zawa_desc = build_youtube_description(cfg, "Zawa Live", "Zawa_Prod", "20-12-2026", [], None)
+    assert "PL_MAO" not in zawa_desc
+
+    db.upsert_vod_catalog({
+        "yt_video_id": "kick_hidden_1",
+        "streamer": "maobigchelong",
+        "title": "Hidden Kick VOD",
+        "published_at": time.time(),
+    })
+    pub_payload = build_public_catalog_payload(cfg, db)
+    assert "maobigchelong" not in json.dumps(pub_payload).lower()
+
+    # 4. Admin API platform field + validation
+    monkeypatch.delenv("WEB_ADMIN_PASSWORD", raising=False)
+    admin_app = create_app(config_path=cfg_path, env_path=env_path)
+    client = TestClient(admin_app)
+    s_map = {s["name"]: s for s in client.get("/api/streamers").json()["streamers"]}
+    assert s_map["maobigchelong"]["platform"] == "kick"
+    assert s_map["Zawa_Prod"]["platform"] == "twitch"
+
+    assert client.post("/api/streamers", json={"name": "bad_plat", "platform": "youtube"}).status_code == 400
+    assert client.post("/api/streamers", json={"name": "kick-user", "platform": "kick"}).status_code == 200
+    s_map2 = {s["name"]: s for s in client.get("/api/streamers").json()["streamers"]}
+    assert s_map2["kick-user"]["platform"] == "kick"

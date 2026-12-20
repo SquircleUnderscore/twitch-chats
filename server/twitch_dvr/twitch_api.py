@@ -28,6 +28,60 @@ def check_is_live_streamlink(streamer, streamlink_path):
         return False
 
 
+def check_kick_live_streamlink(channel, streamlink_path):
+    """Check whether a Kick channel is live via streamlink --json (no browser challenge)."""
+    safe_channel = re.sub(r"[^a-zA-Z0-9_-]", "", str(channel or ""))
+    if not safe_channel:
+        return None
+    cmd = [
+        streamlink_path,
+        "--webbrowser=false",
+        "--json",
+        f"https://kick.com/{safe_channel}",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        logging.warning(f"[LiveMonitor][Kick] Verification echouee pour {safe_channel} : {e}")
+        return None
+
+    data = {}
+    if res.stdout:
+        try:
+            parsed = json.loads(res.stdout)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = {}
+
+    now = time.time()
+    if res.returncode == 0 and isinstance(data.get("streams"), dict) and data["streams"]:
+        meta = data.get("metadata") or {}
+        raw_id = meta.get("id")
+        return {
+            "is_live": True,
+            "title": meta.get("title") or "Live",
+            "game_name": meta.get("category") or "",
+            "stream_id": str(raw_id) if raw_id is not None else None,
+            "updated_at": now,
+        }
+
+    err_text = f"{data.get('error', '')} {res.stderr or ''} {res.stdout or ''}".lower()
+    if "no playable streams found" in err_text:
+        return {
+            "is_live": False,
+            "title": None,
+            "game_name": "",
+            "stream_id": None,
+            "updated_at": now,
+        }
+
+    logging.warning(
+        f"[LiveMonitor][Kick] Verification echouee pour {safe_channel} : {err_text.strip()[:200]}"
+    )
+    return None
+
+
 def get_stream_title(streamer, shutdown_event=None):
     headers = {
         "Client-ID": TWITCH_GQL_CLIENT_ID,
@@ -229,6 +283,7 @@ class LiveMonitor:
         self._consecutive_failures = 0
         self._outage_start = None
         self._poll_count = 0
+        self._last_kick_poll = 0.0
         self._thread = None
 
     def start(self):
@@ -327,6 +382,29 @@ class LiveMonitor:
             }
         self._update_statuses(updates)
 
+    def _split_streamers_by_platform(self, streamers, cfg):
+        streamers_cfg = (cfg or {}).get("streamers", {})
+        twitch_list = []
+        kick_list = []
+        for s in streamers:
+            platform = str(streamers_cfg.get(s, {}).get("platform") or "twitch").strip().lower()
+            if platform == "kick":
+                kick_list.append(s)
+            else:
+                twitch_list.append(s)
+        return twitch_list, kick_list
+
+    def _poll_kick_streamers(self, kick_streamers):
+        updates = {}
+        for channel in kick_streamers:
+            if self.shutdown_event.is_set():
+                return
+            info = check_kick_live_streamlink(channel, self.streamlink_path)
+            if info is not None:
+                updates[channel] = info
+        if updates:
+            self._update_statuses(updates)
+
     def _run(self):
         while not self.shutdown_event.is_set():
             self._poll_count += 1
@@ -344,16 +422,18 @@ class LiveMonitor:
                     extra={"monitored_streamers": len(streamers)},
                 )
 
-            if streamers:
+            twitch_streamers, kick_streamers = self._split_streamers_by_platform(streamers, cfg)
+
+            if twitch_streamers:
                 try:
                     if self.helix_client is not None:
                         try:
-                            updates = self.helix_client.fetch_streams(streamers)
+                            updates = self.helix_client.fetch_streams(twitch_streamers)
                         except Exception as helix_err:
                             logging.warning(f"[LiveMonitor] Echec Helix ({helix_err}), fallback GQL...")
-                            updates = fetch_batch_live_status(streamers)
+                            updates = fetch_batch_live_status(twitch_streamers)
                     else:
-                        updates = fetch_batch_live_status(streamers)
+                        updates = fetch_batch_live_status(twitch_streamers)
 
                     self._update_statuses(updates)
                     self._consecutive_failures = 0
@@ -367,7 +447,7 @@ class LiveMonitor:
                         f"[LiveMonitor] Echec detection Twitch ({self._consecutive_failures}) : {e}"
                     )
                     if self._consecutive_failures >= 3:
-                        self._poll_fallback_streamlink(streamers)
+                        self._poll_fallback_streamlink(twitch_streamers)
                     if outage_duration >= GQL_ALERT_THRESHOLD_SECONDS:
                         self.notifier.notify_error(
                             "gql_outage",
@@ -377,5 +457,12 @@ class LiveMonitor:
                             error_detail=str(e),
                             cooldown_seconds=3600,
                         )
+
+            if kick_streamers:
+                kick_interval = max(15, int((cfg or {}).get("kick_poll_interval_seconds", 45)))
+                now_m = time.monotonic()
+                if self._last_kick_poll == 0.0 or (now_m - self._last_kick_poll) >= kick_interval:
+                    self._poll_kick_streamers(kick_streamers)
+                    self._last_kick_poll = time.monotonic()
 
             self.shutdown_event.wait(self.poll_interval)

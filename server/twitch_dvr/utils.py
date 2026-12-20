@@ -154,20 +154,34 @@ def build_youtube_description(cfg, raw_title, streamer, date_str, chapters_list,
     middle_parts = [p for p in (playlists_section,) if p]
     middle_block = "\n\n" + "\n\n".join(middle_parts) if middle_parts else ""
 
-    description = (
-        f"# Accéder au chat :\n"
-        f"Pour une expérience la plus proche de Twitch, utilisez le script de R1 qui affiche un panneau à côté ou en dessous de la vidéo. Il conserve les emotes et permet même de rechercher des messages sur tout un stream. Installation en 3 clics : https://github.com/SquircleUnderscore/twitch-chats\n"
-        f"Vous pouvez aussi activer les sous-titres YouTube, mais c'est moins ergonomique.\n\n"
-        f"# Info :\n"
-        f"Les VOD sont générées directement depuis le flux Twitch afin de conserver les musiques et de rester accessibles en cas de ban, de réclamation des ayants droit ou au-delà des 60 jours de conservation de Twitch.\n"
-        f"Cependant, certaines productions bloquent la publication sur YouTube. Dans ce cas, contactez-moi sur Discord @squircleunderscore"
-        f"{middle_block}"
-        f"{chapters_section}\n\n"
-        f"{safe_title}\n"
-        f"{date_str}\n"
-        f"{streamer}"
-        f"{chat_tag}"
-    )
+    is_kick = str((cfg.get("streamers") or {}).get(streamer, {}).get("platform") or "twitch").strip().lower() == "kick"
+    if is_kick:
+        description = (
+            f"# Info :\n"
+            f"Les VOD sont générées directement depuis le flux Kick afin de rester accessibles en cas de suppression ou de coupure.\n"
+            f"Cependant, certaines productions bloquent la publication sur YouTube. Dans ce cas, contactez-moi sur Discord @squircleunderscore"
+            f"{middle_block}"
+            f"{chapters_section}\n\n"
+            f"{safe_title}\n"
+            f"{date_str}\n"
+            f"{streamer}"
+            f"{chat_tag}"
+        )
+    else:
+        description = (
+            f"# Accéder au chat :\n"
+            f"Pour une expérience la plus proche de Twitch, utilisez le script de R1 qui affiche un panneau à côté ou en dessous de la vidéo. Il conserve les emotes et permet même de rechercher des messages sur tout un stream. Installation en 3 clics : https://github.com/SquircleUnderscore/twitch-chats\n"
+            f"Vous pouvez aussi activer les sous-titres YouTube, mais c'est moins ergonomique.\n\n"
+            f"# Info :\n"
+            f"Les VOD sont générées directement depuis le flux Twitch afin de conserver les musiques et de rester accessibles en cas de ban, de réclamation des ayants droit ou au-delà des 60 jours de conservation de Twitch.\n"
+            f"Cependant, certaines productions bloquent la publication sur YouTube. Dans ce cas, contactez-moi sur Discord @squircleunderscore"
+            f"{middle_block}"
+            f"{chapters_section}\n\n"
+            f"{safe_title}\n"
+            f"{date_str}\n"
+            f"{streamer}"
+            f"{chat_tag}"
+        )
 
     description = sanitize_youtube_text(description, single_line=False)
 

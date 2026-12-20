@@ -227,7 +227,8 @@ def download_twitch_vod_chat(vod_url, streamer, out_gz_path, out_vtt_path=None,
 
 
 def track_chapters(streamer, raw_file, first_title, chapters_list, stop_event,
-                   chapter_poll_seconds=120, media_clock=None, live_monitor=None, first_game=""):
+                   chapter_poll_seconds=120, media_clock=None, live_monitor=None, first_game="",
+                   allow_twitch_gql_fallback=True):
     while not (os.path.exists(raw_file) and os.path.getsize(raw_file) > 0) and not stop_event.is_set():
         time.sleep(0.5)
     if stop_event.is_set():
@@ -259,7 +260,7 @@ def track_chapters(streamer, raw_file, first_title, chapters_list, stop_event,
             if st.get("is_live"):
                 current_title = st.get("title")
                 current_game = sanitize_youtube_text(st.get("game_name", ""), single_line=True)
-        if not current_title:
+        if not current_title and allow_twitch_gql_fallback:
             current_title = get_stream_title(streamer, shutdown_event=stop_event)
 
         if not current_title or current_title == "Live":
