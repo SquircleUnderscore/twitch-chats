@@ -12,7 +12,7 @@ import time
 import uuid
 from zoneinfo import ZoneInfo
 
-from twitch_dvr.utils import sanitize_filename
+from twitch_dvr.utils import extract_categories_from_chapters, sanitize_filename
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 DAILY_YT_QUOTA_LIMIT = 10000
@@ -143,6 +143,7 @@ class DVRDatabase:
                     gofile_url TEXT NOT NULL DEFAULT '',
                     mirrored_at REAL,
                     chat_gh_ref TEXT NOT NULL DEFAULT '',
+                    categories_json TEXT NOT NULL DEFAULT '[]',
                     hidden INTEGER NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL DEFAULT 0.0
                 );
@@ -180,6 +181,10 @@ class DVRDatabase:
             if "transferit_url" not in vod_cols:
                 conn.execute(
                     "ALTER TABLE vod_catalog ADD COLUMN transferit_url TEXT NOT NULL DEFAULT ''"
+                )
+            if "categories_json" not in vod_cols:
+                conn.execute(
+                    "ALTER TABLE vod_catalog ADD COLUMN categories_json TEXT NOT NULL DEFAULT '[]'"
                 )
 
     def _row_to_job(self, row):
@@ -369,6 +374,23 @@ class DVRDatabase:
             job["yt_attempts"] = 0
         job["next_retry_at"] = 0.0
         job["last_error"] = ""
+        if job.get("deferred_reason") or job.get("state") == "pending_upload":
+            job["bypass_priority_defer"] = True
+        job["deferred_reason"] = ""
+        self.save(job)
+        self.wakeup_event.set()
+        return job
+
+    def force_upload_now(self, job_id):
+        """Bypass low-priority/quota deferral and schedule an upload job immediately."""
+        job = self.get_job(job_id)
+        if not job:
+            return None
+        if job.get("state") != "pending_upload":
+            return False
+        job["bypass_priority_defer"] = True
+        job["deferred_reason"] = ""
+        job["next_retry_at"] = 0.0
         self.save(job)
         self.wakeup_event.set()
         return job
@@ -540,6 +562,8 @@ class DVRDatabase:
             "remaining_units": max(0, int(daily_limit) - used),
             "used_percent": round(min(100.0, (used / daily_limit * 100.0) if daily_limit else 0.0), 1),
             "uploads_today": int(uploads),
+            "reset_start_ts": reset_start_pacific.timestamp(),
+            "next_reset_ts": next_reset_pacific.timestamp(),
             "next_reset_iso": next_reset_pacific.astimezone().isoformat(),
         }
 
@@ -587,6 +611,15 @@ class DVRDatabase:
         d = dict(row)
         d["is_blocked"] = bool(d.get("is_blocked"))
         d["hidden"] = bool(d.get("hidden"))
+        cats = []
+        raw_cats = d.get("categories_json") or "[]"
+        try:
+            parsed = json.loads(raw_cats)
+            if isinstance(parsed, list):
+                cats = [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            cats = []
+        d["categories"] = cats
         return d
 
     def upsert_vod_catalog(self, entry, force_mirrors=False):
@@ -669,6 +702,22 @@ class DVRDatabase:
             chat_gh_ref = (entry.get("chat_gh_ref") or "").strip() or (
                 (existing["chat_gh_ref"] or "").strip() if existing else ""
             )
+            incoming_cats = entry.get("categories")
+            clean_incoming_cats = []
+            if isinstance(incoming_cats, list):
+                seen_c = set()
+                for c_item in incoming_cats:
+                    c_str = str(c_item or "").strip()
+                    if c_str and c_str.lower() not in seen_c:
+                        seen_c.add(c_str.lower())
+                        clean_incoming_cats.append(c_str)
+            if clean_incoming_cats:
+                categories_json = json.dumps(clean_incoming_cats, ensure_ascii=False)
+            elif existing:
+                categories_json = existing.get("categories_json") or "[]"
+            else:
+                categories_json = "[]"
+
             hidden = int(bool(entry["hidden"])) if "hidden" in entry and entry["hidden"] is not None else (
                 int(bool(existing["hidden"])) if existing else 0
             )
@@ -679,8 +728,8 @@ class DVRDatabase:
                     yt_video_id, streamer, title, raw_title, date_str, published_at,
                     duration_seconds, thumbnail_url, playlist_id, source,
                     is_blocked, block_reason, transferit_url, buzzheavier_url, gofile_url,
-                    mirrored_at, chat_gh_ref, hidden, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mirrored_at, chat_gh_ref, categories_json, hidden, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(yt_video_id) DO UPDATE SET
                     streamer=excluded.streamer,
                     title=excluded.title,
@@ -698,6 +747,7 @@ class DVRDatabase:
                     gofile_url=excluded.gofile_url,
                     mirrored_at=excluded.mirrored_at,
                     chat_gh_ref=excluded.chat_gh_ref,
+                    categories_json=excluded.categories_json,
                     hidden=excluded.hidden,
                     updated_at=excluded.updated_at
                 """,
@@ -705,7 +755,7 @@ class DVRDatabase:
                     yt_video_id, streamer, title, raw_title, date_str, published_at,
                     duration_seconds, thumbnail_url, playlist_id, source,
                     is_blocked, block_reason, transferit_url, buzzheavier_url, gofile_url,
-                    mirrored_at, chat_gh_ref, hidden, now,
+                    mirrored_at, chat_gh_ref, categories_json, hidden, now,
                 ),
             )
         return yt_video_id
@@ -756,9 +806,18 @@ class DVRDatabase:
     def sync_job_to_catalog(self, job):
         if not isinstance(job, dict):
             return None
+        ti_url = (job.get("transferit_url") or "").strip()
+        bh_url = (job.get("buzzheavier_url") or "").strip()
+        gf_url = (job.get("gofile_url") or "").strip()
         yt_video_id = (job.get("yt_video_id") or "").strip()
+        is_mirror_only = False
         if not yt_video_id:
-            return None
+            if ti_url or bh_url or gf_url:
+                yt_video_id = f"mirror_{job['job_id']}"
+                is_mirror_only = True
+            else:
+                return None
+
         raw_title = (job.get("raw_title") or "Live").strip()
         date_str = (job.get("date_str") or "").strip()
         published_at = float(job.get("finished_at") or job.get("created_at") or 0.0)
@@ -769,21 +828,31 @@ class DVRDatabase:
                 published_at = time.time()
 
         copyright_status = str(job.get("copyright_status") or "")
-        is_blocked = copyright_status.startswith("blocked")
-        block_reason = ""
-        if is_blocked:
-            if "(" in copyright_status and copyright_status.endswith(")"):
-                block_reason = copyright_status.split("(", 1)[1][:-1].strip()
-            else:
-                block_reason = copyright_status
+        if is_mirror_only:
+            is_blocked = True
+            block_reason = "Miroir uniquement"
+        else:
+            is_blocked = copyright_status.startswith("blocked")
+            block_reason = ""
+            if is_blocked:
+                if "(" in copyright_status and copyright_status.endswith(")"):
+                    block_reason = copyright_status.split("(", 1)[1][:-1].strip()
+                else:
+                    block_reason = copyright_status
 
-        ti_url = (job.get("transferit_url") or "").strip()
-        bh_url = (job.get("buzzheavier_url") or "").strip()
-        gf_url = (job.get("gofile_url") or "").strip()
         mirrored_at = job.get("mirrored_at")
         if (ti_url or bh_url or gf_url) and not mirrored_at:
             mirrored_at = job.get("finished_at") or job.get("updated_at") or job.get("created_at")
 
+        cats = []
+        seen_c = set()
+        for c_item in list(job.get("categories") or []) + extract_categories_from_chapters(job.get("chapters_list") or []):
+            cs = str(c_item or "").strip()
+            if cs and cs.lower() not in seen_c:
+                seen_c.add(cs.lower())
+                cats.append(cs)
+
+        thumb_url = "" if is_mirror_only else f"https://i.ytimg.com/vi/{yt_video_id}/hqdefault.jpg"
         return self.upsert_vod_catalog({
             "yt_video_id": yt_video_id,
             "streamer": job.get("streamer", "unknown"),
@@ -792,15 +861,16 @@ class DVRDatabase:
             "date_str": date_str,
             "published_at": published_at,
             "duration_seconds": int(job.get("duration_seconds") or 0),
-            "thumbnail_url": f"https://i.ytimg.com/vi/{yt_video_id}/hqdefault.jpg",
+            "thumbnail_url": thumb_url,
             "source": "dvr",
-            "is_blocked": is_blocked if copyright_status else None,
+            "is_blocked": is_blocked if (copyright_status or is_mirror_only) else None,
             "block_reason": block_reason,
             "transferit_url": ti_url,
             "buzzheavier_url": bh_url,
             "gofile_url": gf_url,
             "mirrored_at": mirrored_at,
             "chat_gh_ref": (job.get("chat_gh_ref") or "").strip(),
+            "categories": cats,
         })
 
     def sync_all_done_jobs_to_catalog(self, excluded_streamers=None):
@@ -812,8 +882,6 @@ class DVRDatabase:
         synced = 0
         for row in rows:
             job = self._row_to_job(row)
-            if not job.get("yt_video_id"):
-                continue
             if (job.get("streamer") or "").lower() in excluded_lower:
                 continue
             if self.sync_job_to_catalog(job):
@@ -846,6 +914,7 @@ class DVRDatabase:
         streamer=None,
         query=None,
         status_filter=None,
+        category=None,
         year=None,
         sort="newest",
         page=1,
@@ -909,23 +978,33 @@ class DVRDatabase:
         where = f"WHERE {' AND '.join(clauses)}"
 
         with self._lock, self._connect() as conn:
-            total = int(conn.execute(f"SELECT COUNT(*) FROM vod_catalog {where}", params).fetchone()[0])
-            total_pages = max(1, math.ceil(total / per_page)) if total else 1
-            offset = (page - 1) * per_page
-            rows = conn.execute(
-                f"SELECT * FROM vod_catalog {where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
-                params + [per_page, offset],
+            raw_rows = conn.execute(
+                f"SELECT * FROM vod_catalog {where} ORDER BY {order_sql}",
+                params,
             ).fetchall()
 
+        all_items = [self._row_to_vod(r) for r in raw_rows]
+        if category:
+            cat_clean = str(category).strip().lower()
+            if cat_clean:
+                all_items = [
+                    it for it in all_items
+                    if any(c.lower() == cat_clean for c in (it.get("categories") or []))
+                ]
+        total = len(all_items)
+        total_pages = max(1, math.ceil(total / per_page)) if total else 1
+        offset = (page - 1) * per_page
+        page_items = all_items[offset : offset + per_page]
+
         return {
-            "items": [self._row_to_vod(r) for r in rows],
+            "items": page_items,
             "total": total,
             "page": page,
             "per_page": per_page,
             "total_pages": total_pages,
         }
 
-    def get_catalog_stats(self, excluded_streamers=None):
+    def get_catalog_stats(self, excluded_streamers=None, allowed_streamers=None):
         clauses = ["hidden = 0"]
         params = []
         if excluded_streamers:
@@ -934,6 +1013,13 @@ class DVRDatabase:
                 ph = ",".join("?" for _ in ex_lower)
                 clauses.append(f"LOWER(streamer) NOT IN ({ph})")
                 params.extend(ex_lower)
+        if allowed_streamers is not None:
+            al_lower = sorted({s.strip().lower() for s in allowed_streamers if s and s.strip()})
+            if not al_lower:
+                return {"total_vods": 0, "blocked_vods": 0, "by_streamer": {}, "years": [], "categories": []}
+            ph = ",".join("?" for _ in al_lower)
+            clauses.append(f"LOWER(streamer) IN ({ph})")
+            params.extend(al_lower)
         where = f"WHERE {' AND '.join(clauses)}"
 
         with self._lock, self._connect() as conn:
@@ -946,24 +1032,42 @@ class DVRDatabase:
                 params,
             ).fetchall()
             date_rows = conn.execute(
-                f"SELECT date_str, published_at FROM vod_catalog {where}",
+                f"SELECT date_str, published_at, categories_json FROM vod_catalog {where}",
                 params,
             ).fetchall()
 
         by_streamer = {r["streamer"]: int(r["cnt"]) for r in by_rows}
         years = set()
+        cat_counts = {}
+        cat_display = {}
         for r in date_rows:
             ds = (r["date_str"] or "").strip()
             if len(ds) >= 10 and ds[-4:].isdigit():
                 years.add(ds[-4:])
             elif float(r["published_at"] or 0.0) > 0:
                 years.add(str(datetime.fromtimestamp(float(r["published_at"]), tz=timezone.utc).year))
+            try:
+                cats = json.loads(r["categories_json"] or "[]")
+                if isinstance(cats, list):
+                    for c_item in cats:
+                        cs = str(c_item or "").strip()
+                        if cs:
+                            k = cs.lower()
+                            cat_counts[k] = cat_counts.get(k, 0) + 1
+                            cat_display.setdefault(k, cs)
+            except Exception:
+                pass
 
+        sorted_cats = [
+            cat_display[k]
+            for k, _ in sorted(cat_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
         return {
             "total_vods": total,
             "blocked_vods": blocked,
             "by_streamer": by_streamer,
             "years": sorted(years, reverse=True),
+            "categories": sorted_cats,
         }
 
     # --- Public VOD Requests ---

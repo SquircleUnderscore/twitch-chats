@@ -135,6 +135,27 @@ def build_playlist_lines(cfg, current_streamer=None):
     return urls
 
 
+_CHAPTER_CAT_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s*\[([^\[\]\n]{1,64})\]")
+
+
+def extract_categories_from_chapters(chapters_list):
+    """Extract deduplicated stream categories/games from chapter lines in order."""
+    seen = set()
+    cats = []
+    for raw in (chapters_list or []):
+        m = _CHAPTER_CAT_RE.match(str(raw or "").strip())
+        if not m:
+            continue
+        cat = sanitize_youtube_text(m.group(1), single_line=True).strip()
+        if not cat:
+            continue
+        key = cat.lower()
+        if key not in seen:
+            seen.add(key)
+            cats.append(cat)
+    return cats
+
+
 def build_youtube_description(cfg, raw_title, streamer, date_str, chapters_list, chat_gh_ref=None):
     """Build YouTube description with dynamic playlists and safe length capping preserving [TwChat:...]."""
     safe_title = sanitize_youtube_text(raw_title, single_line=True) or "Live"
@@ -144,6 +165,11 @@ def build_youtube_description(cfg, raw_title, streamer, date_str, chapters_list,
         if len(safe_chapters) >= 3
         else ""
     )
+    categories = extract_categories_from_chapters(safe_chapters)
+    cat_line = ""
+    if categories:
+        label = "Catégories" if len(categories) > 1 else "Catégorie"
+        cat_line = f"\n{label} : {', '.join(categories)}"
     chat_tag = f"\n\n[TwChat:{chat_gh_ref}]" if chat_gh_ref else ""
     playlist_urls = build_playlist_lines(cfg, current_streamer=streamer)
     playlists_section = (
@@ -160,6 +186,7 @@ def build_youtube_description(cfg, raw_title, streamer, date_str, chapters_list,
             f"# Info :\n"
             f"Les VOD sont générées directement depuis le flux Kick afin de rester accessibles en cas de suppression ou de coupure.\n"
             f"Cependant, certaines productions bloquent la publication sur YouTube. Dans ce cas, contactez-moi sur Discord @squircleunderscore"
+            f"{cat_line}"
             f"{middle_block}"
             f"{chapters_section}\n\n"
             f"{safe_title}\n"
@@ -175,6 +202,7 @@ def build_youtube_description(cfg, raw_title, streamer, date_str, chapters_list,
             f"# Info :\n"
             f"Les VOD sont générées directement depuis le flux Twitch afin de conserver les musiques et de rester accessibles en cas de ban, de réclamation des ayants droit ou au-delà des 60 jours de conservation de Twitch.\n"
             f"Cependant, certaines productions bloquent la publication sur YouTube. Dans ce cas, contactez-moi sur Discord @squircleunderscore"
+            f"{cat_line}"
             f"{middle_block}"
             f"{chapters_section}\n\n"
             f"{safe_title}\n"

@@ -50,16 +50,42 @@ def _normalize_config(cfg):
     cfg.setdefault("concat_grace_seconds", 600)
     cfg.setdefault("max_concat_total_seconds", 37800)
     cfg.setdefault("kick_poll_interval_seconds", 45)
+    cfg.setdefault("low_priority_window_start_hour", 5)
+    cfg.setdefault("low_priority_safety_margin_units", 200)
+    cfg.setdefault("low_priority_reserve_units", 6500)
 
     for _streamer, scfg in cfg.get("streamers", {}).items():
         scfg["platform"] = str(scfg.get("platform") or "twitch").strip().lower()
         scfg.setdefault("enabled", True)
         scfg.setdefault("include_in_general_playlist", True)
         scfg.setdefault("include_in_description", True)
-        scfg.setdefault(
-            "include_in_public_site",
-            bool(scfg.get("include_in_general_playlist", True)),
-        )
+
+        prio = str(scfg.get("upload_priority") or "normal").strip().lower()
+        scfg["upload_priority"] = prio if prio in ("normal", "low") else "normal"
+        scfg["upload_to_youtube"] = bool(scfg.get("upload_to_youtube", True))
+        if "enable_vtt_captions" not in scfg or scfg["enable_vtt_captions"] is None:
+            scfg["enable_vtt_captions"] = None
+        else:
+            scfg["enable_vtt_captions"] = bool(scfg["enable_vtt_captions"])
+
+        mmode = str(scfg.get("mirror_mode") or "on_copyright").strip().lower()
+        scfg["mirror_mode"] = mmode if mmode in ("on_copyright", "always", "never") else "on_copyright"
+        scfg["mirror_transferit"] = bool(scfg.get("mirror_transferit", True))
+        scfg["mirror_gofile"] = bool(scfg.get("mirror_gofile", True))
+
+        if "public_visibility" in scfg and scfg["public_visibility"] in ("default", "opt_in", "hidden"):
+            vis = scfg["public_visibility"]
+            if vis != "hidden" and scfg.get("include_in_public_site") is False:
+                vis = "hidden"
+        else:
+            inc_pub = bool(
+                scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True))
+            )
+            vis = "default" if inc_pub else "hidden"
+        scfg["public_visibility"] = vis
+        scfg["include_in_public_site"] = vis != "hidden"
+        scfg["public_display_name"] = str(scfg.get("public_display_name") or "").strip()
+
         base_image = scfg.get("base_image", "")
         if base_image and not os.path.isabs(base_image):
             scfg["base_image_path"] = os.path.join(backgrounds_dir, base_image)

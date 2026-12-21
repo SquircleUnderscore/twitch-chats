@@ -27,7 +27,7 @@ const REASON_OPTIONS: { value: RequestReason; label: string }[] = [
 
 function defaultReasonFor(vod: VodEntry | null): RequestReason {
   if (!vod) return "blocked_no_mirror"
-  if (vod.is_blocked) {
+  if (vod.is_blocked || vod.is_mirror_only) {
     return vod.transferit_url || vod.gofile_url || vod.buzzheavier_url ? "mirror_expired" : "blocked_no_mirror"
   }
   return "other"

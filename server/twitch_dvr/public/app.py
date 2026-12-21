@@ -52,17 +52,42 @@ class VodRequestBody(BaseModel):
 
 
 def _public_streamer_maps(cfg):
-    public_streamers = {}
+    public_groups = {}
     excluded_lower = set()
+    display_map = {}
+    default_logins = set()
     for name, scfg in cfg.get("streamers", {}).items():
-        include = bool(
-            scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True))
-        )
-        if include:
-            public_streamers[name] = scfg
-        else:
+        vis = scfg.get("public_visibility")
+        if vis not in ("default", "opt_in", "hidden"):
+            inc = bool(
+                scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True))
+            )
+            vis = "default" if inc else "hidden"
+        if vis == "hidden":
             excluded_lower.add(name.lower())
-    return public_streamers, excluded_lower
+            continue
+        display_name = (scfg.get("public_display_name") or name).strip() or name
+        display_map[name.lower()] = display_name
+        default_vis = vis == "default"
+        if default_vis:
+            default_logins.add(name.lower())
+        if display_name not in public_groups:
+            public_groups[display_name] = {
+                "name": display_name,
+                "text_color": scfg.get("text_color", "#e4e7eb"),
+                "playlist_id": (scfg.get("playlist_id") or "").strip(),
+                "default_visible": default_vis,
+                "logins": [name],
+                "enabled": bool(scfg.get("enabled", True)),
+            }
+        else:
+            grp = public_groups[display_name]
+            grp["logins"].append(name)
+            grp["default_visible"] = grp["default_visible"] or default_vis
+            grp["enabled"] = grp["enabled"] or bool(scfg.get("enabled", True))
+            if not grp["playlist_id"] and scfg.get("playlist_id"):
+                grp["playlist_id"] = scfg.get("playlist_id", "").strip()
+    return public_groups, excluded_lower, display_map, default_logins
 
 
 def _format_chat_url(chat_gh_ref, github_repo):
@@ -105,7 +130,7 @@ def create_public_app(
     cfg = config_store.get()
     db = DVRDatabase(cfg["root_dir"])
 
-    _, initial_excluded = _public_streamer_maps(cfg)
+    _, initial_excluded, _, _ = _public_streamer_maps(cfg)
     try:
         db.sync_all_done_jobs_to_catalog(excluded_streamers=initial_excluded)
     except Exception:
@@ -160,32 +185,50 @@ def create_public_app(
     @app.get("/api/public/meta")
     def public_meta():
         c = _get_cfg()
-        public_streamers, excluded_lower = _public_streamer_maps(c)
-        stats = db.get_catalog_stats(excluded_streamers=excluded_lower)
+        public_groups, excluded_lower, display_map, default_logins = _public_streamer_maps(c)
+        stats_default = db.get_catalog_stats(
+            excluded_streamers=excluded_lower,
+            allowed_streamers=default_logins,
+        )
+        stats_all = db.get_catalog_stats(excluded_streamers=excluded_lower)
         live_map = db.get_all_live_statuses()
         github_repo = (c.get("github_chat_repo") or "").strip()
         general_pid = (c.get("general_playlist_id") or "").strip()
 
-        by_lower = {k.lower(): v for k, v in stats["by_streamer"].items()}
+        counts_by_group = {}
+        for raw_name, cnt in stats_all["by_streamer"].items():
+            canon = display_map.get(raw_name.lower(), raw_name)
+            counts_by_group[canon.lower()] = counts_by_group.get(canon.lower(), 0) + cnt
+
         streamers_list = []
-        for name, scfg in public_streamers.items():
-            st = live_map.get(name, {})
-            pid = (scfg.get("playlist_id") or "").strip()
-            is_live = bool(st.get("is_live", False)) and bool(scfg.get("enabled", True))
+        for display_name, grp in public_groups.items():
+            is_live = False
+            live_title = ""
+            live_game = ""
+            for login in grp["logins"]:
+                st = live_map.get(login, {})
+                if bool(st.get("is_live", False)) and bool((c.get("streamers") or {}).get(login, {}).get("enabled", True)):
+                    is_live = True
+                    live_title = st.get("title", "")
+                    live_game = st.get("game_name", "")
+                    break
+            pid = grp["playlist_id"]
             streamers_list.append({
-                "name": name,
-                "text_color": scfg.get("text_color", "#e4e7eb"),
+                "name": display_name,
+                "text_color": grp["text_color"],
                 "playlist_url": f"https://youtube.com/playlist?list={pid}" if pid else "",
-                "vod_count": by_lower.get(name.lower(), 0),
+                "vod_count": counts_by_group.get(display_name.lower(), 0),
+                "default_visible": bool(grp["default_visible"]),
                 "is_live": is_live,
-                "live_title": st.get("title", "") if is_live else "",
-                "live_game": st.get("game_name", "") if is_live else "",
+                "live_title": live_title,
+                "live_game": live_game,
             })
 
         return {
-            "total_vods": stats["total_vods"],
-            "blocked_vods": stats["blocked_vods"],
-            "available_years": stats["years"],
+            "total_vods": stats_default["total_vods"],
+            "blocked_vods": stats_default["blocked_vods"],
+            "available_years": stats_all["years"],
+            "available_categories": stats_all["categories"],
             "streamers": streamers_list,
             "chat_repo_url": f"https://github.com/{github_repo}" if github_repo else "",
             "general_playlist_url": (
@@ -198,27 +241,40 @@ def create_public_app(
         q: Optional[str] = Query(default=None, max_length=120),
         streamer: Optional[str] = Query(default=None, max_length=64),
         status: str = Query(default="all"),
+        category: Optional[str] = Query(default=None, max_length=80),
         year: Optional[str] = Query(default=None, max_length=8),
         sort: str = Query(default="newest"),
         page: int = Query(default=1, ge=1, le=5000),
         per_page: int = Query(default=24, ge=1, le=60),
     ):
         c = _get_cfg()
-        public_streamers, excluded_lower = _public_streamer_maps(c)
+        public_groups, excluded_lower, display_map, default_logins = _public_streamer_maps(c)
         github_repo = (c.get("github_chat_repo") or "").strip()
-        color_by_lower = {k.lower(): sc.get("text_color", "#e4e7eb") for k, sc in public_streamers.items()}
+        color_by_lower = {k.lower(): grp["text_color"] for k, grp in public_groups.items()}
 
-        if streamer and streamer.strip().lower() in excluded_lower:
-            return {"items": [], "total": 0, "page": page, "per_page": per_page, "total_pages": 1}
+        allowed_scope = None
+        if streamer and streamer.strip():
+            s_clean = streamer.strip().lower()
+            if s_clean in excluded_lower:
+                return {"items": [], "total": 0, "page": page, "per_page": per_page, "total_pages": 1}
+            matched_logins = [
+                login.lower()
+                for login, canon in display_map.items()
+                if canon.lower() == s_clean or login == s_clean
+            ]
+            allowed_scope = set(matched_logins) if matched_logins else {s_clean}
+        else:
+            allowed_scope = default_logins
 
         status_filter = status if status in ("available", "blocked", "with_chat") else None
         sort_key = sort if sort in ("newest", "oldest", "longest") else "newest"
 
         res = db.query_vod_catalog(
+            allowed_streamers=allowed_scope,
             excluded_streamers=excluded_lower,
-            streamer=streamer,
             query=q,
             status_filter=status_filter,
+            category=category,
             year=year,
             sort=sort_key,
             page=page,
@@ -230,6 +286,8 @@ def create_public_app(
         items = []
         for row in res["items"]:
             vid = row["yt_video_id"]
+            is_mirror_only = vid.startswith("mirror_")
+            canonical_streamer = display_map.get(row["streamer"].lower(), row["streamer"])
             ti_url = (row.get("transferit_url") or "").strip()
             bh_url = (row.get("buzzheavier_url") or "").strip()
             gf_url = (row.get("gofile_url") or "").strip()
@@ -242,19 +300,23 @@ def create_public_app(
                 or (bh_url and (bh_days is None or bh_days > 0))
                 or (gf_url and (gf_days is None or gf_days > 0))
             )
-            is_blocked = bool(row.get("is_blocked"))
+            is_blocked = bool(row.get("is_blocked")) or is_mirror_only
             chat_ref = (row.get("chat_gh_ref") or "").strip()
+            thumb_url = (row.get("thumbnail_url") or "").strip()
+            if not thumb_url and not is_mirror_only:
+                thumb_url = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
             items.append({
                 "yt_video_id": vid,
-                "yt_url": f"https://youtu.be/{vid}",
-                "streamer": row["streamer"],
-                "streamer_color": color_by_lower.get(row["streamer"].lower(), "#9aa1a9"),
+                "yt_url": "" if is_mirror_only else f"https://youtu.be/{vid}",
+                "streamer": canonical_streamer,
+                "streamer_color": color_by_lower.get(canonical_streamer.lower(), "#9aa1a9"),
                 "title": row["title"],
                 "date_str": row.get("date_str", ""),
                 "published_at": row.get("published_at", 0.0),
                 "duration_seconds": int(row.get("duration_seconds") or 0),
-                "thumbnail_url": row.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                "thumbnail_url": thumb_url,
                 "is_blocked": is_blocked,
+                "is_mirror_only": is_mirror_only,
                 "block_reason": row.get("block_reason", "") if is_blocked else "",
                 "transferit_url": ti_url,
                 "transferit_days_left": ti_days,
@@ -266,6 +328,7 @@ def create_public_app(
                 "mirrors_likely_expired": bool(is_blocked and not has_active_mirror),
                 "chat_gh_ref": chat_ref,
                 "chat_gh_url": _format_chat_url(chat_ref, github_repo),
+                "categories": list(row.get("categories") or []),
                 "has_open_request": vid in open_req_ids,
             })
 
@@ -294,7 +357,7 @@ def create_public_app(
                 raise HTTPException(status_code=403, detail="Requête cross-origin bloquée.")
 
         c = _get_cfg()
-        _, excluded_lower = _public_streamer_maps(c)
+        _, excluded_lower, _, _ = _public_streamer_maps(c)
 
         vid = (body.yt_video_id or "").strip()
         vod = db.get_vod(vid)

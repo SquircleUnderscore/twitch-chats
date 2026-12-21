@@ -309,10 +309,15 @@ async function loadJobs() {
       }
 
       const errHtml = j.last_error ? `<div class="text-danger small mt-1">${esc(j.last_error.slice(0, 140))}</div>` : "";
+      const isDeferred = j.state === "pending_upload" && j.deferred_reason && j.next_retry_at && j.next_retry_at > Date.now() / 1000;
+      const deferHtml = isDeferred ? `<div class="text-warning small mt-1"><span class="badge bg-yellow-lt me-1">En attente quota</span>${esc(j.deferred_reason)}</div>` : "";
       const retryNote = (j.next_retry_at && j.next_retry_at > Date.now() / 1000 && j.state !== "done" && j.state !== "failed")
         ? `<div class="text-secondary small">Prochain essai : ${fmtDate(j.next_retry_at)}</div>` : "";
 
       const actions = [];
+      if (isDeferred) {
+        actions.push(`<button class="btn btn-sm btn-outline-warning" data-action="force-upload" data-job-id="${esc(j.job_id)}">Forcer</button>`);
+      }
       if (j.state !== "done") {
         actions.push(`<button class="btn btn-sm btn-outline-primary" data-action="retry" data-job-id="${esc(j.job_id)}">Relancer</button>`);
       }
@@ -324,7 +329,7 @@ async function loadJobs() {
       return `<tr>
         <td class="text-nowrap small">${fmtDate(j.created_at)}</td>
         <td><strong>${esc(j.streamer)}</strong></td>
-        <td><div>${esc(j.raw_title)}</div>${progHtml}${errHtml}${retryNote}</td>
+        <td><div>${esc(j.raw_title)}</div>${progHtml}${deferHtml}${errHtml}${retryNote}</td>
         <td>${stateBadge(j)}</td>
         <td><div class="d-flex flex-wrap gap-1">${links.join("") || '<span class="text-secondary">—</span>'}</div></td>
         <td class="text-end text-nowrap"><div class="btn-list justify-content-end">${actions.join("")}</div></td>
@@ -339,6 +344,14 @@ async function retryJob(id) {
   try {
     await api(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST" });
     showToast("Job replanifié immédiatement.");
+    loadJobs();
+  } catch (e) { showToast(e.message, "error"); }
+}
+
+async function forceUploadJob(id) {
+  try {
+    await api(`/api/jobs/${encodeURIComponent(id)}/force-upload`, { method: "POST" });
+    showToast("Upload forcé immédiatement (priorité contournée).");
     loadJobs();
   } catch (e) { showToast(e.message, "error"); }
 }
@@ -373,13 +386,29 @@ async function loadStreamers() {
         ? `<span class="badge bg-green-lt">Actif</span>`
         : `<span class="badge bg-secondary-lt">En pause</span>`;
       const visBadges = [];
+      if (s.upload_priority === "low") {
+        visBadges.push(`<span class="badge bg-azure-lt me-1 mt-1">Priorité basse</span>`);
+      }
+      if (s.upload_to_youtube === false) {
+        visBadges.push(`<span class="badge bg-red-lt me-1 mt-1">Sans YouTube</span>`);
+      }
+      if (s.mirror_mode === "always") {
+        visBadges.push(`<span class="badge bg-teal-lt me-1 mt-1">Miroirs auto</span>`);
+      } else if (s.mirror_mode === "never") {
+        visBadges.push(`<span class="badge bg-secondary-lt me-1 mt-1">Sans miroirs</span>`);
+      }
+      if (s.enable_vtt_captions === false) {
+        visBadges.push(`<span class="badge bg-secondary-lt me-1 mt-1">Sans VTT</span>`);
+      }
       if (s.include_in_general_playlist === false) {
         visBadges.push(`<span class="badge bg-yellow-lt me-1 mt-1">Hors playlist gén.</span>`);
       }
       if (s.include_in_description === false) {
         visBadges.push(`<span class="badge bg-yellow-lt me-1 mt-1">Hors description</span>`);
       }
-      if (s.include_in_public_site === false) {
+      if (s.public_visibility === "opt_in") {
+        visBadges.push(`<span class="badge bg-purple-lt mt-1">Public sur sélection</span>`);
+      } else if (s.public_visibility === "hidden" || s.include_in_public_site === false) {
         visBadges.push(`<span class="badge bg-orange-lt mt-1">Hors site public</span>`);
       }
       return `<div class="col-md-6 col-lg-4">
@@ -418,10 +447,17 @@ function openAddStreamerModal() {
   document.getElementById("sm-color").value = "#FFFFFF";
   document.getElementById("sm-color-picker").value = "#ffffff";
   document.getElementById("sm-darken").value = "0.5";
+  document.getElementById("sm-priority").value = "normal";
+  document.getElementById("sm-vtt").value = "global";
+  document.getElementById("sm-mirror-mode").value = "on_copyright";
+  document.getElementById("sm-public-vis").value = "default";
+  document.getElementById("sm-public-name").value = "";
+  document.getElementById("sm-yt-enabled").checked = true;
+  document.getElementById("sm-mirror-ti").checked = true;
+  document.getElementById("sm-mirror-gf").checked = true;
   document.getElementById("sm-enabled").checked = true;
   document.getElementById("sm-in-general").checked = true;
   document.getElementById("sm-in-desc").checked = true;
-  document.getElementById("sm-in-public").checked = true;
   document.getElementById("sm-white-bg").checked = false;
   document.getElementById("sm-white-wrap").classList.remove("d-none");
   document.getElementById("sm-bg-file").value = "";
@@ -443,10 +479,17 @@ function openEditStreamerModal(name) {
     document.getElementById("sm-color-picker").value = s.text_color;
   }
   document.getElementById("sm-darken").value = String(s.bg_darken ?? 0.5);
+  document.getElementById("sm-priority").value = s.upload_priority || "normal";
+  document.getElementById("sm-vtt").value = s.enable_vtt_captions === true ? "true" : (s.enable_vtt_captions === false ? "false" : "global");
+  document.getElementById("sm-mirror-mode").value = s.mirror_mode || "on_copyright";
+  document.getElementById("sm-public-vis").value = s.public_visibility || (s.include_in_public_site === false ? "hidden" : "default");
+  document.getElementById("sm-public-name").value = s.public_display_name || "";
+  document.getElementById("sm-yt-enabled").checked = s.upload_to_youtube !== false;
+  document.getElementById("sm-mirror-ti").checked = s.mirror_transferit !== false;
+  document.getElementById("sm-mirror-gf").checked = s.mirror_gofile !== false;
   document.getElementById("sm-enabled").checked = !!s.enabled;
   document.getElementById("sm-in-general").checked = s.include_in_general_playlist !== false;
   document.getElementById("sm-in-desc").checked = s.include_in_description !== false;
-  document.getElementById("sm-in-public").checked = s.include_in_public_site !== false;
   document.getElementById("sm-white-wrap").classList.add("d-none");
   document.getElementById("sm-bg-file").value = "";
   streamerModalObj.show();
@@ -459,10 +502,20 @@ async function saveStreamerModal() {
   const playlist_id = document.getElementById("sm-playlist").value.trim();
   const text_color = document.getElementById("sm-color").value.trim();
   const bg_darken = parseFloat(document.getElementById("sm-darken").value || "0.5");
+  const upload_priority = document.getElementById("sm-priority").value;
+  const vttRaw = document.getElementById("sm-vtt").value;
+  const enable_vtt_captions = vttRaw === "global" ? null : (vttRaw === "true");
+  const clear_vtt_override = vttRaw === "global";
+  const mirror_mode = document.getElementById("sm-mirror-mode").value;
+  const public_visibility = document.getElementById("sm-public-vis").value;
+  const public_display_name = document.getElementById("sm-public-name").value.trim();
+  const upload_to_youtube = document.getElementById("sm-yt-enabled").checked;
+  const mirror_transferit = document.getElementById("sm-mirror-ti").checked;
+  const mirror_gofile = document.getElementById("sm-mirror-gf").checked;
   const enabled = document.getElementById("sm-enabled").checked;
   const include_in_general_playlist = document.getElementById("sm-in-general").checked;
   const include_in_description = document.getElementById("sm-in-desc").checked;
-  const include_in_public_site = document.getElementById("sm-in-public").checked;
+  const include_in_public_site = public_visibility !== "hidden";
   const bgFile = document.getElementById("sm-bg-file").files[0];
 
   try {
@@ -472,7 +525,10 @@ async function saveStreamerModal() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name, platform, playlist_id, text_color, bg_darken, enabled,
+          upload_priority, upload_to_youtube, enable_vtt_captions,
+          mirror_mode, mirror_transferit, mirror_gofile,
           include_in_general_playlist, include_in_description, include_in_public_site,
+          public_visibility, public_display_name,
           create_white_bg: document.getElementById("sm-white-bg").checked,
         }),
       });
@@ -482,7 +538,10 @@ async function saveStreamerModal() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           platform, playlist_id, text_color, bg_darken, enabled,
+          upload_priority, upload_to_youtube, enable_vtt_captions, clear_vtt_override,
+          mirror_mode, mirror_transferit, mirror_gofile,
           include_in_general_playlist, include_in_description, include_in_public_site,
+          public_visibility, public_display_name,
         }),
       });
     }
@@ -559,12 +618,32 @@ async function loadOrphans() {
   } catch (e) { showToast(e.message, "error"); }
 }
 
+function readRattrapageOverrides() {
+  const yt = document.getElementById("rat-ov-yt").value;
+  const prio = document.getElementById("rat-ov-prio").value;
+  const vtt = document.getElementById("rat-ov-vtt").value;
+  const mirror = document.getElementById("rat-ov-mirror").value;
+  const ti = document.getElementById("rat-ov-ti").checked;
+  const gf = document.getElementById("rat-ov-gf").checked;
+  const ov = {};
+  if (yt) ov.upload_to_youtube = yt === "true";
+  if (prio) ov.upload_priority = prio;
+  if (vtt) ov.enable_vtt_captions = vtt === "true";
+  if (mirror) ov.mirror_mode = mirror;
+  if (!ti || !gf) {
+    ov.mirror_transferit = ti;
+    ov.mirror_gofile = gf;
+  }
+  return Object.keys(ov).length ? ov : null;
+}
+
 async function enqueueOrphan(streamer, filePath) {
   try {
+    const overrides = readRattrapageOverrides();
     await api("/api/rattrapage/enqueue-local", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ streamer, file_path: filePath }),
+      body: JSON.stringify({ streamer, file_path: filePath, overrides }),
     });
     showToast("Fichier ajouté à la file d'upload !");
     loadOrphans();
@@ -576,16 +655,17 @@ async function submitTwitchVod() {
   const vod_url = document.getElementById("rat-vod-url").value.trim();
   const title = document.getElementById("rat-vod-title").value.trim() || null;
   const date_str = document.getElementById("rat-vod-date").value.trim() || null;
-  if (!vod_url) { showToast("Colle une URL de VOD Twitch.", "error"); return; }
+  const overrides = readRattrapageOverrides();
+  if (!vod_url) { showToast("Colle une URL de VOD Twitch ou Kick.", "error"); return; }
   try {
     await api("/api/rattrapage/twitch-vod", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ streamer, vod_url, title, date_str }),
+      body: JSON.stringify({ streamer, vod_url, title, date_str, overrides }),
     });
     document.getElementById("rat-vod-url").value = "";
     document.getElementById("rat-vod-title").value = "";
-    showToast("VOD ajoutée à la file (téléchargement yt-dlp + chat VOD + upload auto).");
+    showToast("VOD ajoutée à la file de traitement.");
     switchTab("jobs");
   } catch (e) { showToast(e.message, "error"); }
 }
@@ -603,6 +683,9 @@ async function loadSettings() {
     document.getElementById("set-block-countries").value = (s.copyright_block_countries || []).join(", ");
     document.getElementById("set-copy-delay").value = s.copyright_check_delay_seconds;
     document.getElementById("set-copy-attempts").value = s.copyright_check_max_attempts;
+    document.getElementById("set-lp-hour").value = s.low_priority_window_start_hour ?? 5;
+    document.getElementById("set-lp-margin").value = s.low_priority_safety_margin_units ?? 200;
+    document.getElementById("set-lp-reserve").value = s.low_priority_reserve_units ?? 6500;
     document.getElementById("set-enable-vtt").checked = !!s.enable_vtt_captions;
     document.getElementById("set-enable-mirror").checked = !!s.enable_copyright_mirror;
   } catch (e) { showToast(e.message, "error"); }
@@ -622,6 +705,9 @@ async function saveSettings() {
     copyright_block_countries: countries,
     copyright_check_delay_seconds: parseInt(document.getElementById("set-copy-delay").value, 10),
     copyright_check_max_attempts: parseInt(document.getElementById("set-copy-attempts").value, 10),
+    low_priority_window_start_hour: parseInt(document.getElementById("set-lp-hour").value, 10),
+    low_priority_safety_margin_units: parseInt(document.getElementById("set-lp-margin").value, 10),
+    low_priority_reserve_units: parseInt(document.getElementById("set-lp-reserve").value, 10),
     enable_vtt_captions: document.getElementById("set-enable-vtt").checked,
     enable_copyright_mirror: document.getElementById("set-enable-mirror").checked,
   };
@@ -830,6 +916,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const jobId = btn.dataset.jobId;
     if (!jobId) return;
     if (btn.dataset.action === "retry") retryJob(jobId);
+    else if (btn.dataset.action === "force-upload") forceUploadJob(jobId);
     else if (btn.dataset.action === "mirror") mirrorJob(jobId);
     else if (btn.dataset.action === "delete") deleteJob(jobId);
   });

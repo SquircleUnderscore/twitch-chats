@@ -333,43 +333,56 @@ def upload_to_gofile(file_path, curl_path="/usr/bin/curl"):
         return None, f"Reponse JSON invalide ({e}) : {(res.stdout or '')[:200]}"
 
 
-def upload_to_mirrors(file_path, cfg, streamer, raw_title, video_id, chat_gh_ref=None):
-    """Upload a VOD to both Transfer.it and Gofile, log links and append mirror_links.log."""
+def upload_to_mirrors(file_path, cfg, streamer, raw_title, video_id, chat_gh_ref=None, targets=None):
+    """Upload a VOD to selected mirrors (Transfer.it and/or Gofile), log links and append mirror_links.log."""
     curl_path = cfg.get("curl_path", "/usr/bin/curl")
     ti_concurrency = int(cfg.get("transferit_concurrency", 4))
     clean_title = sanitize_youtube_text(raw_title, single_line=True)
-    results = {"transferit": None, "gofile": None, "errors": {}}
-
-    logging.info(f"[{streamer}] Upload miroir Transfer.it en cours...")
-    ti_url, ti_err = upload_to_transferit(
-        file_path, title=clean_title or None, concurrency=ti_concurrency
-    )
-    if ti_url:
-        results["transferit"] = ti_url
-        logging.info(f"[{streamer}] Lien Transfer.it : {ti_url}")
+    if targets is None:
+        target_set = {"transferit", "gofile"}
     else:
-        results["errors"]["transferit"] = ti_err or "erreur inconnue"
-        logging.error(f"[{streamer}] Echec upload Transfer.it : {ti_err}")
+        target_set = {str(t).strip().lower() for t in targets if t}
 
-    logging.info(f"[{streamer}] Upload miroir Gofile en cours...")
-    gf_url, gf_err = upload_to_gofile(file_path, curl_path=curl_path)
-    if gf_url:
-        results["gofile"] = gf_url
-        logging.info(f"[{streamer}] Lien Gofile : {gf_url}")
+    results = {"transferit": None, "gofile": None, "errors": {}, "targets": sorted(target_set)}
+
+    if "transferit" in target_set:
+        logging.info(f"[{streamer}] Upload miroir Transfer.it en cours...")
+        ti_url, ti_err = upload_to_transferit(
+            file_path, title=clean_title or None, concurrency=ti_concurrency
+        )
+        if ti_url:
+            results["transferit"] = ti_url
+            logging.info(f"[{streamer}] Lien Transfer.it : {ti_url}")
+        else:
+            results["errors"]["transferit"] = ti_err or "erreur inconnue"
+            logging.error(f"[{streamer}] Echec upload Transfer.it : {ti_err}")
     else:
-        results["errors"]["gofile"] = gf_err or "erreur inconnue"
-        logging.error(f"[{streamer}] Echec upload Gofile : {gf_err}")
+        ti_url = None
+
+    if "gofile" in target_set:
+        logging.info(f"[{streamer}] Upload miroir Gofile en cours...")
+        gf_url, gf_err = upload_to_gofile(file_path, curl_path=curl_path)
+        if gf_url:
+            results["gofile"] = gf_url
+            logging.info(f"[{streamer}] Lien Gofile : {gf_url}")
+        else:
+            results["errors"]["gofile"] = gf_err or "erreur inconnue"
+            logging.error(f"[{streamer}] Echec upload Gofile : {gf_err}")
+    else:
+        gf_url = None
 
     mirror_log_path = os.path.join(cfg["root_dir"], "mirror_links.log")
     yt_url = f"https://youtu.be/{video_id}" if video_id else "N/A"
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ti_log = ti_url or ("FAILED" if "transferit" in target_set else "SKIPPED")
+    gf_log = gf_url or ("FAILED" if "gofile" in target_set else "SKIPPED")
     line_parts = [
         f"[{ts}]",
         f"streamer={streamer}",
         f"title={clean_title}",
         f"youtube={yt_url}",
-        f"transferit={ti_url or 'FAILED'}",
-        f"gofile={gf_url or 'FAILED'}",
+        f"transferit={ti_log}",
+        f"gofile={gf_log}",
     ]
     if chat_gh_ref:
         line_parts.append(f"chat=[TwChat:{chat_gh_ref}]")

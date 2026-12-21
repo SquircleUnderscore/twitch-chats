@@ -350,9 +350,59 @@
                       <input id="rat-vod-date" type="text" class="form-control" placeholder="ex. 19-12-2026" />
                     </div>
                     <div class="text-secondary small mb-3">
-                      Le chat de la VOD est aussi récupéré automatiquement via l'API GraphQL Twitch (archive <code>[TwChat:...]</code> + miniatures calées sur les pics).
+                      Le chat de la VOD Twitch est aussi récupéré automatiquement via l'API GraphQL (archive <code>[TwChat:...]</code> + miniatures calées sur les pics). URL Kick acceptées aussi.
                     </div>
-                    <button class="btn btn-primary w-100" onclick="submitTwitchVod()">Lancer le téléchargement &amp; upload</button>
+                    <details class="mb-3">
+                      <summary class="small text-secondary" style="cursor:pointer">Options de traitement (défaut : réglages du streamer)</summary>
+                      <div class="border rounded p-2 mt-2">
+                        <div class="row g-2">
+                          <div class="col-6">
+                            <label class="form-label small mb-1">Upload YouTube</label>
+                            <select id="rat-ov-yt" class="form-select form-select-sm">
+                              <option value="">Streamer</option>
+                              <option value="true">Oui</option>
+                              <option value="false">Non</option>
+                            </select>
+                          </div>
+                          <div class="col-6">
+                            <label class="form-label small mb-1">Priorité</label>
+                            <select id="rat-ov-prio" class="form-select form-select-sm">
+                              <option value="">Streamer</option>
+                              <option value="normal">Normale</option>
+                              <option value="low">Basse (quota)</option>
+                            </select>
+                          </div>
+                          <div class="col-6">
+                            <label class="form-label small mb-1">Sous-titres VTT</label>
+                            <select id="rat-ov-vtt" class="form-select form-select-sm">
+                              <option value="">Streamer</option>
+                              <option value="true">Oui</option>
+                              <option value="false">Non</option>
+                            </select>
+                          </div>
+                          <div class="col-6">
+                            <label class="form-label small mb-1">Mode miroirs</label>
+                            <select id="rat-ov-mirror" class="form-select form-select-sm">
+                              <option value="">Streamer</option>
+                              <option value="on_copyright">Sur copyright</option>
+                              <option value="always">Toujours</option>
+                              <option value="never">Jamais</option>
+                            </select>
+                          </div>
+                          <div class="col-12 d-flex gap-3 pt-1">
+                            <label class="form-check form-check-inline mb-0 small">
+                              <input id="rat-ov-ti" class="form-check-input" type="checkbox" checked />
+                              <span class="form-check-label">Transfer.it</span>
+                            </label>
+                            <label class="form-check form-check-inline mb-0 small">
+                              <input id="rat-ov-gf" class="form-check-input" type="checkbox" checked />
+                              <span class="form-check-label">Gofile</span>
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+                    </details>
+                    <button class="btn btn-primary w-100" onclick="submitTwitchVod()">Lancer le téléchargement &amp; traitement</button>
                   </div>
                 </div>
               </div>
@@ -475,6 +525,18 @@
                         <label class="form-label">Nb max vérifications copyright</label>
                         <input id="set-copy-attempts" type="number" class="form-control" min="1" max="12" />
                       </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Fenêtre basse priorité (heure locale)</label>
+                        <input id="set-lp-hour" type="number" class="form-control" min="0" max="23" />
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Marge sécurité quota (unités)</label>
+                        <input id="set-lp-margin" type="number" class="form-control" min="0" max="5000" />
+                      </div>
+                      <div class="col-md-4">
+                        <label class="form-label">Réserve soirée (reliquats)</label>
+                        <input id="set-lp-reserve" type="number" class="form-control" min="0" max="10000" />
+                      </div>
                       <div class="col-12 d-flex flex-wrap gap-4 pt-1">
                         <label class="form-check form-switch">
                           <input id="set-enable-vtt" class="form-check-input" type="checkbox" />
@@ -591,6 +653,59 @@
               <input type="number" id="sm-darken" class="form-control" step="0.1" min="0" max="1" value="0.5" />
             </div>
           </div>
+          <div class="row mb-2">
+            <div class="col-6">
+              <label class="form-label">Priorité YouTube</label>
+              <select id="sm-priority" class="form-select">
+                <option value="normal">Normale</option>
+                <option value="low">Basse (fin de quota)</option>
+              </select>
+            </div>
+            <div class="col-6">
+              <label class="form-label">Sous-titres YouTube (VTT)</label>
+              <select id="sm-vtt" class="form-select">
+                <option value="global">Suivre réglage global</option>
+                <option value="true">Oui</option>
+                <option value="false">Non</option>
+              </select>
+            </div>
+          </div>
+          <div class="row mb-2">
+            <div class="col-6">
+              <label class="form-label">Mode miroirs</label>
+              <select id="sm-mirror-mode" class="form-select">
+                <option value="on_copyright">Sur blocage copyright</option>
+                <option value="always">Toujours uploader</option>
+                <option value="never">Jamais</option>
+              </select>
+            </div>
+            <div class="col-6">
+              <label class="form-label">Visibilité site public</label>
+              <select id="sm-public-vis" class="form-select">
+                <option value="default">Affiché par défaut</option>
+                <option value="opt_in">Sélection manuelle uniquement</option>
+                <option value="hidden">Masqué</option>
+              </select>
+            </div>
+          </div>
+          <div class="mb-2">
+            <label class="form-label">Nom affiché / regroupement public (optionnel)</label>
+            <input type="text" id="sm-public-name" class="form-control" placeholder="ex. maobigschlong (regroupe Twitch + Kick)" />
+          </div>
+          <div class="mb-2 d-flex flex-wrap gap-3">
+            <label class="form-check mb-0">
+              <input type="checkbox" id="sm-yt-enabled" class="form-check-input" checked />
+              <span class="form-check-label">Uploader sur YouTube</span>
+            </label>
+            <label class="form-check mb-0">
+              <input type="checkbox" id="sm-mirror-ti" class="form-check-input" checked />
+              <span class="form-check-label">Transfer.it</span>
+            </label>
+            <label class="form-check mb-0">
+              <input type="checkbox" id="sm-mirror-gf" class="form-check-input" checked />
+              <span class="form-check-label">Gofile</span>
+            </label>
+          </div>
           <div class="mb-2 form-check">
             <input type="checkbox" id="sm-enabled" class="form-check-input" checked />
             <label class="form-check-label" for="sm-enabled">Actif (surveillé par le DVR)</label>
@@ -602,10 +717,6 @@
           <div class="mb-2 form-check">
             <input type="checkbox" id="sm-in-desc" class="form-check-input" checked />
             <label class="form-check-label" for="sm-in-desc">Afficher la playlist dans la description des lives</label>
-          </div>
-          <div class="mb-2 form-check">
-            <input type="checkbox" id="sm-in-public" class="form-check-input" checked />
-            <label class="form-check-label" for="sm-in-public">Afficher sur le site public</label>
           </div>
           <div class="mb-2 form-check" id="sm-white-wrap">
             <input type="checkbox" id="sm-white-bg" class="form-check-input" />

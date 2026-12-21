@@ -36,7 +36,11 @@ STREAMER_RE = re.compile(r"^[A-Za-z0-9_-]{2,32}$")
 COLOR_RE = re.compile(r"^(#[0-9A-Fa-f]{3,6}|[a-zA-Z]{3,20})$")
 DURATION_RE = re.compile(r"^\d+[hms]$")
 ALLOWED_PLATFORMS = ("twitch", "kick")
+ALLOWED_PRIORITIES = ("normal", "low")
+ALLOWED_MIRROR_MODES = ("on_copyright", "always", "never")
+ALLOWED_PUBLIC_VISIBILITIES = ("default", "opt_in", "hidden")
 TWITCH_VOD_URL_RE = re.compile(r"^https://(?:(?:www|m)\.)?twitch\.tv/videos/\d+(?:[/?#].*)?$", re.I)
+KICK_VOD_URL_RE = re.compile(r"^https://(?:www\.)?kick\.com/[A-Za-z0-9_-]+/videos/[A-Za-z0-9-]+(?:[/?#].*)?$", re.I)
 TRANSFERIT_URL_RE = re.compile(r"^https://transfer\.it/t/[A-Za-z0-9_-]{6,32}/?$", re.I)
 BUZZHEAVIER_URL_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)?buzzheavier\.com/\S+$", re.I)
 GOFILE_URL_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)?gofile\.io/\S+$", re.I)
@@ -58,6 +62,18 @@ class SettingsUpdate(BaseModel):
     copyright_block_countries: Optional[list[str]] = None
     min_free_disk_gb: Optional[float] = None
     critical_free_disk_gb: Optional[float] = None
+    low_priority_window_start_hour: Optional[int] = None
+    low_priority_safety_margin_units: Optional[int] = None
+    low_priority_reserve_units: Optional[int] = None
+
+
+class JobOverrides(BaseModel):
+    upload_priority: Optional[str] = None
+    upload_to_youtube: Optional[bool] = None
+    enable_vtt_captions: Optional[bool] = None
+    mirror_mode: Optional[str] = None
+    mirror_transferit: Optional[bool] = None
+    mirror_gofile: Optional[bool] = None
 
 
 class StreamerCreate(BaseModel):
@@ -67,9 +83,17 @@ class StreamerCreate(BaseModel):
     text_color: str = "white"
     bg_darken: float = 0.5
     enabled: bool = True
+    upload_priority: str = "normal"
+    upload_to_youtube: bool = True
+    enable_vtt_captions: Optional[bool] = None
+    mirror_mode: str = "on_copyright"
+    mirror_transferit: bool = True
+    mirror_gofile: bool = True
     include_in_general_playlist: bool = True
     include_in_description: bool = True
     include_in_public_site: bool = True
+    public_visibility: Optional[str] = None
+    public_display_name: str = ""
     create_white_bg: bool = False
 
 
@@ -79,9 +103,18 @@ class StreamerUpdate(BaseModel):
     text_color: Optional[str] = None
     bg_darken: Optional[float] = None
     enabled: Optional[bool] = None
+    upload_priority: Optional[str] = None
+    upload_to_youtube: Optional[bool] = None
+    enable_vtt_captions: Optional[bool] = None
+    clear_vtt_override: Optional[bool] = None
+    mirror_mode: Optional[str] = None
+    mirror_transferit: Optional[bool] = None
+    mirror_gofile: Optional[bool] = None
     include_in_general_playlist: Optional[bool] = None
     include_in_description: Optional[bool] = None
     include_in_public_site: Optional[bool] = None
+    public_visibility: Optional[str] = None
+    public_display_name: Optional[str] = None
 
 
 class CatalogMirrorsUpdate(BaseModel):
@@ -101,6 +134,7 @@ class LocalRattrapageRequest(BaseModel):
     file_path: str
     title: Optional[str] = None
     date_str: Optional[str] = None
+    overrides: Optional[JobOverrides] = None
 
 
 class TwitchVodRequest(BaseModel):
@@ -108,6 +142,26 @@ class TwitchVodRequest(BaseModel):
     vod_url: str
     title: Optional[str] = None
     date_str: Optional[str] = None
+    overrides: Optional[JobOverrides] = None
+
+
+def _clean_job_overrides(ov: Optional[JobOverrides]) -> dict:
+    if ov is None:
+        return {}
+    out = {}
+    if ov.upload_priority is not None and ov.upload_priority.strip().lower() in ALLOWED_PRIORITIES:
+        out["upload_priority"] = ov.upload_priority.strip().lower()
+    if ov.upload_to_youtube is not None:
+        out["upload_to_youtube"] = bool(ov.upload_to_youtube)
+    if ov.enable_vtt_captions is not None:
+        out["enable_vtt_captions"] = bool(ov.enable_vtt_captions)
+    if ov.mirror_mode is not None and ov.mirror_mode.strip().lower() in ALLOWED_MIRROR_MODES:
+        out["mirror_mode"] = ov.mirror_mode.strip().lower()
+    if ov.mirror_transferit is not None:
+        out["mirror_transferit"] = bool(ov.mirror_transferit)
+    if ov.mirror_gofile is not None:
+        out["mirror_gofile"] = bool(ov.mirror_gofile)
+    return out
 
 
 def _tail_file(path, max_lines=200, level_filter=None):
@@ -294,6 +348,15 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
             raise HTTPException(status_code=404, detail="Job introuvable")
         return {"status": "ok", "job": job}
 
+    @app.post("/api/jobs/{job_id}/force-upload")
+    def force_upload_job(job_id: str, _auth: bool = Depends(require_auth)):
+        res = db.force_upload_now(job_id)
+        if res is None:
+            raise HTTPException(status_code=404, detail="Job introuvable")
+        if res is False:
+            raise HTTPException(status_code=400, detail="Ce job n'est pas en attente d'upload.")
+        return {"status": "ok", "job": res}
+
     @app.post("/api/jobs/{job_id}/mirror")
     def force_mirror(job_id: str, _auth: bool = Depends(require_auth)):
         res = db.force_mirror_now(job_id)
@@ -337,11 +400,17 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 "text_color": scfg.get("text_color", "white"),
                 "bg_darken": scfg.get("bg_darken", 0.5),
                 "enabled": bool(scfg.get("enabled", True)),
+                "upload_priority": scfg.get("upload_priority", "normal"),
+                "upload_to_youtube": bool(scfg.get("upload_to_youtube", True)),
+                "enable_vtt_captions": scfg.get("enable_vtt_captions"),
+                "mirror_mode": scfg.get("mirror_mode", "on_copyright"),
+                "mirror_transferit": bool(scfg.get("mirror_transferit", True)),
+                "mirror_gofile": bool(scfg.get("mirror_gofile", True)),
                 "include_in_general_playlist": bool(scfg.get("include_in_general_playlist", True)),
                 "include_in_description": bool(scfg.get("include_in_description", True)),
-                "include_in_public_site": bool(
-                    scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True))
-                ),
+                "include_in_public_site": bool(scfg.get("include_in_public_site", True)),
+                "public_visibility": scfg.get("public_visibility", "default"),
+                "public_display_name": scfg.get("public_display_name", ""),
                 "base_image": bg_file,
                 "has_background": bool(bg_path and os.path.exists(bg_path)),
                 "background_url": f"/api/backgrounds/{bg_file}" if bg_file else None,
@@ -367,6 +436,15 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         platform = (body.platform or "twitch").strip().lower()
         if platform not in ALLOWED_PLATFORMS:
             raise HTTPException(status_code=400, detail="Plateforme invalide (twitch ou kick)")
+        prio = (body.upload_priority or "normal").strip().lower()
+        if prio not in ALLOWED_PRIORITIES:
+            raise HTTPException(status_code=400, detail="Priorité invalide (normal ou low)")
+        mmode = (body.mirror_mode or "on_copyright").strip().lower()
+        if mmode not in ALLOWED_MIRROR_MODES:
+            raise HTTPException(status_code=400, detail="Mode miroir invalide")
+        vis = (body.public_visibility or ("default" if body.include_in_public_site else "hidden")).strip().lower()
+        if vis not in ALLOWED_PUBLIC_VISIBILITIES:
+            raise HTTPException(status_code=400, detail="Visibilité publique invalide")
         if not COLOR_RE.match(body.text_color.strip()):
             raise HTTPException(status_code=400, detail="Couleur invalide (ex. #0ACEFF ou yellow)")
 
@@ -389,9 +467,17 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 "text_color": body.text_color.strip(),
                 "bg_darken": float(body.bg_darken),
                 "enabled": bool(body.enabled),
+                "upload_priority": prio,
+                "upload_to_youtube": bool(body.upload_to_youtube),
+                "enable_vtt_captions": body.enable_vtt_captions,
+                "mirror_mode": mmode,
+                "mirror_transferit": bool(body.mirror_transferit),
+                "mirror_gofile": bool(body.mirror_gofile),
                 "include_in_general_playlist": bool(body.include_in_general_playlist),
                 "include_in_description": bool(body.include_in_description),
-                "include_in_public_site": bool(body.include_in_public_site),
+                "include_in_public_site": vis != "hidden",
+                "public_visibility": vis,
+                "public_display_name": (body.public_display_name or "").strip(),
             }
 
         config_store.update(_mutate)
@@ -406,10 +492,20 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
             plat_val = body.platform.strip().lower()
             if plat_val not in ALLOWED_PLATFORMS:
                 raise HTTPException(status_code=400, detail="Plateforme invalide (twitch ou kick)")
+        if body.upload_priority is not None and body.upload_priority.strip().lower() not in ALLOWED_PRIORITIES:
+            raise HTTPException(status_code=400, detail="Priorité invalide")
+        if body.mirror_mode is not None and body.mirror_mode.strip().lower() not in ALLOWED_MIRROR_MODES:
+            raise HTTPException(status_code=400, detail="Mode miroir invalide")
+        if body.public_visibility is not None and body.public_visibility.strip().lower() not in ALLOWED_PUBLIC_VISIBILITIES:
+            raise HTTPException(status_code=400, detail="Visibilité publique invalide")
         if body.text_color is not None and not COLOR_RE.match(body.text_color.strip()):
             raise HTTPException(status_code=400, detail="Couleur invalide")
 
+        became_hidden = False
+        vis_changed = False
+
         def _mutate(cfg_dict):
+            nonlocal became_hidden, vis_changed
             sc = cfg_dict["streamers"][name]
             if body.platform is not None:
                 sc["platform"] = body.platform.strip().lower()
@@ -421,17 +517,43 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 sc["bg_darken"] = max(0.0, min(1.0, float(body.bg_darken)))
             if body.enabled is not None:
                 sc["enabled"] = bool(body.enabled)
+            if body.upload_priority is not None:
+                sc["upload_priority"] = body.upload_priority.strip().lower()
+            if body.upload_to_youtube is not None:
+                sc["upload_to_youtube"] = bool(body.upload_to_youtube)
+            if body.clear_vtt_override:
+                sc["enable_vtt_captions"] = None
+            elif body.enable_vtt_captions is not None:
+                sc["enable_vtt_captions"] = bool(body.enable_vtt_captions)
+            if body.mirror_mode is not None:
+                sc["mirror_mode"] = body.mirror_mode.strip().lower()
+            if body.mirror_transferit is not None:
+                sc["mirror_transferit"] = bool(body.mirror_transferit)
+            if body.mirror_gofile is not None:
+                sc["mirror_gofile"] = bool(body.mirror_gofile)
             if body.include_in_general_playlist is not None:
                 sc["include_in_general_playlist"] = bool(body.include_in_general_playlist)
             if body.include_in_description is not None:
                 sc["include_in_description"] = bool(body.include_in_description)
-            if body.include_in_public_site is not None:
+            if body.public_visibility is not None:
+                new_vis = body.public_visibility.strip().lower()
+                sc["public_visibility"] = new_vis
+                sc["include_in_public_site"] = new_vis != "hidden"
+                became_hidden = new_vis == "hidden"
+                vis_changed = True
+            elif body.include_in_public_site is not None:
                 sc["include_in_public_site"] = bool(body.include_in_public_site)
+                sc["public_visibility"] = "default" if body.include_in_public_site else "hidden"
+                became_hidden = not body.include_in_public_site
+                vis_changed = True
+            if body.public_display_name is not None:
+                sc["public_display_name"] = body.public_display_name.strip()
+                vis_changed = True
 
         config_store.update(_mutate)
-        if body.include_in_public_site is False:
+        if became_hidden:
             db.delete_vods_by_streamers([name])
-        if body.include_in_public_site is not None:
+        if vis_changed:
             _trigger_catalog_publish()
         return {"status": "updated", "name": name}
 
@@ -617,6 +739,9 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 "state": "pending_upload",
             }
 
+        cleaned_ov = _clean_job_overrides(body.overrides)
+        if cleaned_ov:
+            job["overrides"] = cleaned_ov
         job_id = db.enqueue(job)
         return {"status": "enqueued", "job_id": job_id, "job": db.get_job(job_id)}
 
@@ -626,10 +751,10 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
         if body.streamer not in c.get("streamers", {}):
             raise HTTPException(status_code=400, detail="Streamer inconnu dans config.json")
         vod_url = body.vod_url.strip()
-        if not TWITCH_VOD_URL_RE.match(vod_url):
+        if not (TWITCH_VOD_URL_RE.match(vod_url) or KICK_VOD_URL_RE.match(vod_url)):
             raise HTTPException(
                 status_code=400,
-                detail="URL VOD Twitch invalide (attendu : https://www.twitch.tv/videos/...)",
+                detail="URL VOD invalide (attendu : Twitch /videos/... ou Kick /videos/...)",
             )
 
         date_str = (body.date_str or datetime.now().strftime("%d-%m-%Y")).strip()
@@ -647,6 +772,9 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
             "segments": [],
             "state": "pending_download",
         }
+        cleaned_ov = _clean_job_overrides(body.overrides)
+        if cleaned_ov:
+            job["overrides"] = cleaned_ov
         job_id = db.enqueue(job)
         return {"status": "enqueued", "job_id": job_id, "job": db.get_job(job_id)}
 
@@ -672,6 +800,9 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
             "copyright_block_countries": list(c.get("copyright_block_countries", ["FR"])),
             "min_free_disk_gb": float(c.get("min_free_disk_gb", 20)),
             "critical_free_disk_gb": float(c.get("critical_free_disk_gb", 5)),
+            "low_priority_window_start_hour": int(c.get("low_priority_window_start_hour", 5)),
+            "low_priority_safety_margin_units": int(c.get("low_priority_safety_margin_units", 200)),
+            "low_priority_reserve_units": int(c.get("low_priority_reserve_units", 6500)),
         }
 
     @app.put("/api/settings")
@@ -694,6 +825,12 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
             raise HTTPException(status_code=400, detail="min_free_disk_gb doit être >= 1")
         if body.critical_free_disk_gb is not None and body.critical_free_disk_gb < 0.5:
             raise HTTPException(status_code=400, detail="critical_free_disk_gb doit être >= 0.5")
+        if body.low_priority_window_start_hour is not None and not (0 <= body.low_priority_window_start_hour <= 23):
+            raise HTTPException(status_code=400, detail="low_priority_window_start_hour doit être entre 0 et 23")
+        if body.low_priority_safety_margin_units is not None and not (0 <= body.low_priority_safety_margin_units <= 5000):
+            raise HTTPException(status_code=400, detail="low_priority_safety_margin_units invalide")
+        if body.low_priority_reserve_units is not None and not (0 <= body.low_priority_reserve_units <= 10000):
+            raise HTTPException(status_code=400, detail="low_priority_reserve_units invalide")
 
         def _mutate(cfg_dict):
             if body.concat_grace_seconds is not None:
@@ -721,6 +858,12 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
                 cfg_dict["min_free_disk_gb"] = float(body.min_free_disk_gb)
             if body.critical_free_disk_gb is not None:
                 cfg_dict["critical_free_disk_gb"] = float(body.critical_free_disk_gb)
+            if body.low_priority_window_start_hour is not None:
+                cfg_dict["low_priority_window_start_hour"] = int(body.low_priority_window_start_hour)
+            if body.low_priority_safety_margin_units is not None:
+                cfg_dict["low_priority_safety_margin_units"] = int(body.low_priority_safety_margin_units)
+            if body.low_priority_reserve_units is not None:
+                cfg_dict["low_priority_reserve_units"] = int(body.low_priority_reserve_units)
 
         config_store.update(_mutate)
         return {"status": "saved", "settings": get_settings(_auth=True)}
@@ -771,11 +914,14 @@ def create_app(config_path=DEFAULT_CONFIG_PATH, env_path=DEFAULT_ENV_PATH):
     }
 
     def _excluded_public_streamers(c):
-        return {
-            name.lower()
-            for name, sc in c.get("streamers", {}).items()
-            if not sc.get("include_in_public_site", sc.get("include_in_general_playlist", True))
-        }
+        out = set()
+        for name, sc in c.get("streamers", {}).items():
+            vis = sc.get("public_visibility")
+            if vis == "hidden" or (
+                vis is None and not sc.get("include_in_public_site", sc.get("include_in_general_playlist", True))
+            ):
+                out.add(name.lower())
+        return out
 
     @app.post("/api/catalog/import")
     def start_catalog_import(_auth: bool = Depends(require_auth)):

@@ -1,6 +1,6 @@
 """Sequential post-processing & upload worker: download (rattrapage), remux/concat, upload, copyright check, mirrors."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -39,8 +39,177 @@ from twitch_dvr.utils import (
     build_youtube_description,
     build_youtube_title,
     check_disk_space,
+    extract_categories_from_chapters,
     sanitize_filename,
 )
+
+
+def resolve_job_options(job, cfg):
+    """Resolve effective upload/caption/mirror/priority options: global -> streamer -> job.overrides."""
+    streamer = (job or {}).get("streamer", "")
+    scfg = (cfg or {}).get("streamers", {}).get(streamer, {})
+    overrides = (job or {}).get("overrides") or {}
+
+    prio = str(overrides.get("upload_priority") or scfg.get("upload_priority") or "normal").strip().lower()
+    if prio not in ("normal", "low"):
+        prio = "normal"
+
+    if "upload_to_youtube" in overrides and overrides["upload_to_youtube"] is not None:
+        upload_to_youtube = bool(overrides["upload_to_youtube"])
+    else:
+        upload_to_youtube = bool(scfg.get("upload_to_youtube", True))
+
+    if "enable_vtt_captions" in overrides and overrides["enable_vtt_captions"] is not None:
+        enable_vtt = bool(overrides["enable_vtt_captions"])
+    elif scfg.get("enable_vtt_captions") is not None:
+        enable_vtt = bool(scfg["enable_vtt_captions"])
+    else:
+        enable_vtt = bool((cfg or {}).get("enable_vtt_captions", True))
+
+    mmode_raw = overrides.get("mirror_mode") or scfg.get("mirror_mode") or "on_copyright"
+    mirror_mode = str(mmode_raw).strip().lower()
+    if mirror_mode not in ("on_copyright", "always", "never"):
+        mirror_mode = "on_copyright"
+
+    if "mirror_transferit" in overrides and overrides["mirror_transferit"] is not None:
+        use_ti = bool(overrides["mirror_transferit"])
+    else:
+        use_ti = bool(scfg.get("mirror_transferit", True))
+
+    if "mirror_gofile" in overrides and overrides["mirror_gofile"] is not None:
+        use_gf = bool(overrides["mirror_gofile"])
+    else:
+        use_gf = bool(scfg.get("mirror_gofile", True))
+
+    targets = []
+    if use_ti:
+        targets.append("transferit")
+    if use_gf:
+        targets.append("gofile")
+
+    return {
+        "upload_priority": prio,
+        "upload_to_youtube": upload_to_youtube,
+        "enable_vtt_captions": enable_vtt,
+        "mirror_mode": mirror_mode,
+        "mirror_targets": tuple(targets),
+    }
+
+
+def estimate_job_quota_units(job, cfg, scfg, eff):
+    """Estimate YouTube Data API v3 quota units required to upload this job."""
+    units = 1600
+    thumb_file = (job or {}).get("thumb_file", "")
+    if thumb_file:
+        units += 50
+    chat_file = (job or {}).get("chat_file", "")
+    if eff.get("enable_vtt_captions") and chat_file and os.path.exists(chat_file) and os.path.getsize(chat_file) > 10:
+        units += 400
+    if scfg.get("playlist_id"):
+        units += 50
+    if (cfg or {}).get("general_playlist_id") and scfg.get("include_in_general_playlist", True):
+        units += 50
+    return units
+
+
+def evaluate_low_priority_upload(job, cfg, db, eff, now_utc=None):
+    """Decide whether a low-priority YouTube upload should proceed or be deferred.
+
+    Returns (action, defer_until_ts, reason) where action is "proceed" or "defer".
+    """
+    if not eff.get("upload_to_youtube") or eff.get("upload_priority") != "low":
+        return "proceed", None, ""
+    if job.get("bypass_priority_defer"):
+        return "proceed", None, ""
+
+    now_dt = now_utc or datetime.now(timezone.utc)
+    now_ts = now_dt.timestamp()
+    streamers_cfg = (cfg or {}).get("streamers", {})
+    high_prio_names = {
+        name for name, sc in streamers_cfg.items()
+        if str(sc.get("upload_priority") or "normal").strip().lower() != "low"
+    }
+
+    # Defer while any normal-priority streamer is live/recording/grace_wait
+    try:
+        live_map = db.get_all_live_statuses()
+        for sname, st in live_map.items():
+            if sname not in high_prio_names:
+                continue
+            updated = float(st.get("updated_at") or 0.0)
+            if (now_ts - updated) < 1800 and (
+                st.get("is_live") or st.get("phase") in ("recording", "grace_wait")
+            ):
+                return "defer", now_ts + 300, f"Priorité basse : {sname} est en live/enregistrement"
+    except Exception:
+        pass
+
+    # Defer while any normal-priority job is downloading, remuxing, or uploading
+    try:
+        active_jobs = db.list_jobs()
+        for other in active_jobs:
+            if other.get("job_id") == job.get("job_id"):
+                continue
+            if other.get("streamer") in high_prio_names and other.get("state") in (
+                "pending_download",
+                "pending_remux",
+                "pending_upload",
+            ):
+                return "defer", now_ts + 300, f"Priorité basse : job prioritaire actif ({other.get('streamer')})"
+    except Exception:
+        pass
+
+    quota = db.get_today_quota_summary(now_utc=now_dt)
+    remaining = int(quota.get("remaining_units", 0))
+    reset_start_ts = float(quota.get("reset_start_ts") or 0.0)
+    next_reset_ts = float(quota.get("next_reset_ts") or (now_ts + 3600))
+    scfg = streamers_cfg.get(job.get("streamer", ""), {})
+    needed_units = estimate_job_quota_units(job, cfg, scfg, eff)
+    safety_margin = max(0, int((cfg or {}).get("low_priority_safety_margin_units", 200)))
+    reserve_units = max(0, int((cfg or {}).get("low_priority_reserve_units", 6500)))
+    window_start_hour = max(0, min(23, int((cfg or {}).get("low_priority_window_start_hour", 5))))
+
+    local_tz = datetime.now().astimezone().tzinfo
+    next_reset_local = datetime.fromtimestamp(next_reset_ts, tz=local_tz)
+    window_start_dt = next_reset_local.replace(
+        hour=window_start_hour, minute=0, second=0, microsecond=0
+    )
+    if window_start_dt.timestamp() > next_reset_ts:
+        window_start_dt = window_start_dt - timedelta(days=1)
+    window_start_ts = min(window_start_dt.timestamp(), next_reset_ts)
+
+    if window_start_ts <= now_ts < next_reset_ts:
+        if remaining >= needed_units + safety_margin:
+            return "proceed", None, ""
+        return (
+            "defer",
+            next_reset_ts + 120,
+            f"Quota insuffisant avant reset ({remaining}u restants, ~{needed_units + safety_margin}u requis)",
+        )
+
+    created_at = float(job.get("created_at") or now_ts)
+    if created_at < reset_start_ts and (remaining - needed_units) >= reserve_units:
+        return "proceed", None, ""
+
+    target_wait = window_start_ts if window_start_ts > now_ts else (next_reset_ts + 120)
+    return (
+        "defer",
+        target_wait,
+        f"Priorité basse : attente fenêtre fin de quota ({window_start_hour:02d}h00)",
+    )
+
+
+def _format_mirror_links_lines(video_id, ti_url, gf_url, targets, chat_gh_ref=None, include_yt_blocked=True):
+    lines = []
+    if include_yt_blocked and video_id:
+        lines.append(f"**YouTubeBlocked** : https://youtu.be/{video_id}")
+    if "transferit" in targets:
+        lines.append(f"**Transfer.it** : {ti_url or 'échec'}")
+    if "gofile" in targets:
+        lines.append(f"**Gofile** : {gf_url or 'échec'}")
+    if chat_gh_ref:
+        lines.append(f"**Chat** : [TwChat:{chat_gh_ref}]")
+    return lines
 
 
 def classify_youtube_error(stderr, meta_json_path=None):
@@ -207,28 +376,35 @@ def _run_ffmpeg_with_progress(cmd, total_duration_sec, db, job, label_prefix, ti
 
 
 def _handle_download(job, cfg, db, notifier):
-    """Download a Twitch VOD via yt-dlp (+ optional VOD chat via GQL) with live progress."""
+    """Download a Twitch/Kick VOD via yt-dlp (+ optional Twitch VOD chat via GQL) with live progress."""
     streamer = job["streamer"]
     vod_url = job.get("source_vod_url", "").strip()
     if not vod_url:
         db.move_to_failed(job, "source_vod_url manquant")
         return
 
+    eff = resolve_job_options(job, cfg)
     yt_dlp_path = cfg.get("yt_dlp_path", "/usr/local/bin/yt-dlp")
     streamer_dir = os.path.join(cfg["root_dir"], streamer)
     os.makedirs(streamer_dir, exist_ok=True)
     last_push = [0.0]
 
-    # Probe title if user left title blank
-    if not job.get("raw_title") or job["raw_title"] == "VOD Rattrapage":
+    # Probe title & category if missing
+    need_title = not job.get("raw_title") or job["raw_title"] == "VOD Rattrapage"
+    need_cat = not job.get("categories")
+    if need_title or need_cat:
         _update_job_progress(db, job, 0, "Lecture infos VOD...", last_push, force=True)
         try:
             probe = subprocess.run(
-                [yt_dlp_path, "--print", "%(title)s", "--no-warnings", "--", vod_url],
+                [yt_dlp_path, "--print", "%(title)s\n%(categories.0)s", "--no-warnings", "--", vod_url],
                 capture_output=True, text=True, timeout=60,
             )
             if probe.returncode == 0 and probe.stdout.strip():
-                job["raw_title"] = probe.stdout.strip().splitlines()[0]
+                lines = [ln.strip() for ln in probe.stdout.strip().splitlines()]
+                if need_title and lines and lines[0] and lines[0] != "NA":
+                    job["raw_title"] = lines[0]
+                if need_cat and len(lines) >= 2 and lines[1] and lines[1] != "NA":
+                    job["categories"] = [lines[1]]
         except Exception:
             pass
 
@@ -297,7 +473,7 @@ def _handle_download(job, cfg, db, notifier):
         if extract_twitch_vod_id(vod_url):
             _update_job_progress(db, job, None, "Téléchargement chat VOD...", last_push, force=True)
             try:
-                enable_vtt = bool(cfg.get("enable_vtt_captions", True))
+                enable_vtt = bool(eff["enable_vtt_captions"])
                 count, has_vtt = download_twitch_vod_chat(
                     vod_url,
                     streamer,
@@ -580,11 +756,16 @@ def _record_upload_quota(db, streamer, job_id, has_thumb, has_vtt, playlist_coun
 
 def _sync_catalog_safe(db, job, cfg):
     """Best-effort sync of a DVR job into the public vod_catalog table."""
-    if not job or not job.get("yt_video_id"):
+    if not job:
+        return
+    has_yt = bool((job.get("yt_video_id") or "").strip())
+    has_mirror = bool((job.get("transferit_url") or "").strip() or (job.get("gofile_url") or "").strip())
+    if not has_yt and not has_mirror:
         return
     streamer = job.get("streamer", "")
     scfg = (cfg or {}).get("streamers", {}).get(streamer, {})
-    if not scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True)):
+    vis = scfg.get("public_visibility")
+    if vis == "hidden" or (vis is None and not scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True))):
         return
     try:
         db.sync_job_to_catalog(job)
@@ -594,8 +775,11 @@ def _sync_catalog_safe(db, job, cfg):
 
 
 def _finalize_uploaded_job(job, cfg, db, notifier, yt_video_id, chat_gh_ref,
-                           opt_file, thumb_file, chat_file, chat_gz_file):
+                           opt_file, thumb_file, chat_file, chat_gz_file, eff=None):
     streamer = job["streamer"]
+    raw_title = job.get("raw_title", "Live")
+    if eff is None:
+        eff = resolve_job_options(job, cfg)
     _safe_remove(thumb_file)
     _safe_remove(chat_file)
     if chat_gh_ref:
@@ -605,13 +789,55 @@ def _finalize_uploaded_job(job, cfg, db, notifier, yt_video_id, chat_gh_ref,
         job["yt_video_id"] = yt_video_id
         job["yt_url"] = f"https://youtu.be/{yt_video_id}"
 
+    mirror_mode = eff.get("mirror_mode", "on_copyright")
+    mirror_targets = eff.get("mirror_targets") or ()
+
+    if mirror_mode == "always" and mirror_targets and os.path.exists(opt_file):
+        mirrors = upload_to_mirrors(
+            opt_file, cfg, streamer, raw_title, yt_video_id,
+            chat_gh_ref=chat_gh_ref, targets=mirror_targets,
+        )
+        ti_url = mirrors.get("transferit")
+        gf_url = mirrors.get("gofile")
+        if ti_url:
+            job["transferit_url"] = ti_url
+        if gf_url:
+            job["gofile_url"] = gf_url
+        if ti_url or gf_url:
+            job["mirrored_at"] = time.time()
+            job["already_mirrored"] = True
+            _safe_remove(opt_file)
+            links_lines = _format_mirror_links_lines(
+                yt_video_id, ti_url, gf_url, mirror_targets,
+                chat_gh_ref=chat_gh_ref, include_yt_blocked=False,
+            )
+            notifier.notify_error(
+                "yt_always_mirrored",
+                streamer,
+                f"La VOD « {raw_title} » a été envoyée sur YouTube et sur les miroirs configurés.\n"
+                f"**YouTube** : https://youtu.be/{yt_video_id}\n" + "\n".join(links_lines),
+                error_detail=(json.dumps(mirrors["errors"], ensure_ascii=False) if mirrors["errors"] else None),
+                cooldown_seconds=0,
+                ping=False,
+            )
+        else:
+            logging.error(f"[{streamer}] Echec miroirs systematiques (video conservee pour check copyright) : {mirrors['errors']}")
+
     enable_mirror = bool(cfg.get("enable_copyright_mirror", True))
-    if (
+    should_check_copyright = (
         enable_mirror
         and yt_video_id
-        and os.path.exists(opt_file)
-        and check_disk_space(cfg["root_dir"], cfg, notifier) != "critical"
-    ):
+        and mirror_mode != "never"
+        and (
+            job.get("already_mirrored")
+            or (
+                mirror_targets
+                and os.path.exists(opt_file)
+                and check_disk_space(cfg["root_dir"], cfg, notifier) != "critical"
+            )
+        )
+    )
+    if should_check_copyright:
         delay = max(60, int(cfg.get("copyright_check_delay_seconds", 900)))
         job["state"] = "pending_copyright_check"
         job["copyright_checks"] = 0
@@ -633,6 +859,7 @@ def _finalize_uploaded_job(job, cfg, db, notifier, yt_video_id, chat_gh_ref,
 def _handle_upload(job, cfg, db, notifier):
     streamer = job["streamer"]
     scfg = cfg.get("streamers", {}).get(streamer, {})
+    eff = resolve_job_options(job, cfg)
     opt_file = job.get("opt_file", "")
     chat_file = job.get("chat_file", "")
     chat_gz_file = job.get("chat_gz_file", "")
@@ -642,10 +869,83 @@ def _handle_upload(job, cfg, db, notifier):
     chapters_list = job.get("chapters_list", [])
 
     if not os.path.exists(opt_file):
-        msg = "Le fichier vidéo converti (.mp4) est introuvable avant l'upload YouTube."
+        msg = "Le fichier vidéo converti (.mp4) est introuvable avant l'upload."
         logging.error(f"[{streamer}] {msg} ({opt_file})")
         notifier.notify_error("upload_missing", streamer, msg, error_detail=opt_file, cooldown_seconds=0)
         db.move_to_failed(job, "opt_file missing")
+        return
+
+    if eff["upload_to_youtube"]:
+        action, defer_until_ts, defer_reason = evaluate_low_priority_upload(job, cfg, db, eff)
+        if action == "defer":
+            if job.get("deferred_reason") != defer_reason:
+                logging.info(f"[{streamer}] Upload differe : {defer_reason}")
+            job["deferred_reason"] = defer_reason
+            job["next_retry_at"] = float(defer_until_ts)
+            db.save(job)
+            return
+        if job.get("deferred_reason"):
+            job["deferred_reason"] = ""
+            db.save(job)
+
+    if not eff["upload_to_youtube"]:
+        chat_gh_ref = job.get("chat_gh_ref")
+        github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+        github_repo = cfg.get("github_chat_repo", "").strip()
+        last_push = [0.0]
+        if not chat_gh_ref and chat_gz_file and os.path.exists(chat_gz_file) and github_repo and github_token:
+            _update_job_progress(db, job, None, "Upload chat GitHub...", last_push, force=True)
+            gh_ref, _gh_err = upload_chat_to_github(chat_gz_file, github_repo, github_token)
+            if gh_ref:
+                chat_gh_ref = gh_ref
+                job["chat_gh_ref"] = chat_gh_ref
+                db.save(job)
+
+        mirror_mode = eff["mirror_mode"]
+        mirror_targets = eff["mirror_targets"]
+        if mirror_mode != "never" and mirror_targets:
+            _update_job_progress(db, job, None, "Upload miroirs (sans YouTube)...", last_push, force=True)
+            mirrors = upload_to_mirrors(
+                opt_file, cfg, streamer, raw_title, "",
+                chat_gh_ref=chat_gh_ref, targets=mirror_targets,
+            )
+            _clear_job_progress(job)
+            ti_url = mirrors.get("transferit")
+            gf_url = mirrors.get("gofile")
+            job["transferit_url"] = ti_url
+            job["gofile_url"] = gf_url
+            if ti_url or gf_url:
+                job["mirrored_at"] = time.time()
+                job["mirror_only"] = True
+                _safe_remove(thumb_file)
+                _safe_remove(chat_file)
+                if chat_gh_ref:
+                    _safe_remove(chat_gz_file)
+                _safe_remove(opt_file)
+                links_lines = _format_mirror_links_lines(
+                    "", ti_url, gf_url, mirror_targets,
+                    chat_gh_ref=chat_gh_ref, include_yt_blocked=False,
+                )
+                notifier.notify_error(
+                    "mirror_only_done",
+                    streamer,
+                    f"La VOD « {raw_title} » a été envoyée uniquement sur les miroirs (YouTube désactivé).\n"
+                    + "\n".join(links_lines),
+                    error_detail=(json.dumps(mirrors["errors"], ensure_ascii=False) if mirrors["errors"] else None),
+                    cooldown_seconds=0,
+                    ping=False,
+                )
+                db.mark_done(job)
+                _sync_catalog_safe(db, job, cfg)
+            else:
+                db.move_to_failed(job, f"mirror-only failed: {mirrors['errors']}")
+        else:
+            _clear_job_progress(job)
+            job["local_only"] = True
+            if chat_gh_ref:
+                _safe_remove(chat_gz_file)
+            logging.info(f"[{streamer}] Mode local uniquement : fichier conserve ({opt_file}).")
+            db.mark_done(job)
         return
 
     has_thumbnail = job.get("has_thumbnail", False) and os.path.exists(thumb_file)
@@ -761,7 +1061,7 @@ def _handle_upload(job, cfg, db, notifier):
     if use_thumb:
         cmd_upload.extend(["-thumbnail", thumb_file])
     use_vtt = bool(
-        cfg.get("enable_vtt_captions", True)
+        eff["enable_vtt_captions"]
         and chat_file
         and os.path.exists(chat_file)
         and os.path.getsize(chat_file) > 10
@@ -784,7 +1084,7 @@ def _handle_upload(job, cfg, db, notifier):
         logging.info(f"[{streamer}] Upload reussi (id={yt_video_id or 'inconnu'}).")
         _finalize_uploaded_job(
             job, cfg, db, notifier, yt_video_id, chat_gh_ref,
-            opt_file, thumb_file, chat_file, chat_gz_file,
+            opt_file, thumb_file, chat_file, chat_gz_file, eff=eff,
         )
         return
 
@@ -808,7 +1108,7 @@ def _handle_upload(job, cfg, db, notifier):
         )
         _finalize_uploaded_job(
             job, cfg, db, notifier, yt_video_id, chat_gh_ref,
-            opt_file, thumb_file, chat_file, chat_gz_file,
+            opt_file, thumb_file, chat_file, chat_gz_file, eff=eff,
         )
         return
 
@@ -826,15 +1126,24 @@ def _handle_upload(job, cfg, db, notifier):
         return
 
     if err_kind == "quota_exceeded":
+        now_ts = time.time()
+        try:
+            q_info = db.get_today_quota_summary()
+            retry_at = float(q_info.get("next_reset_ts") or (now_ts + QUOTA_RETRY_SECONDS)) + 120.0
+            retry_at = max(now_ts + 300.0, min(now_ts + 86400.0, retry_at))
+        except Exception:
+            retry_at = now_ts + QUOTA_RETRY_SECONDS
+        wait_min = max(1, int(round((retry_at - now_ts) / 60.0)))
         notifier.notify_error(
             "yt_quota_exceeded",
             streamer,
-            "Le quota quotidien d'uploads YouTube est atteint (limite API). "
-            "Pas de panique, la VOD reste bien en file d'attente et je retenterai automatiquement dans 2 heures.",
+            f"Le quota quotidien d'uploads YouTube est atteint (limite API). "
+            f"Pas de panique, la VOD reste bien en file d'attente et je retenterai automatiquement dans ~{wait_min} min (après le reset YouTube).",
             error_detail=err_tail,
             cooldown_seconds=7200,
         )
-        job["next_retry_at"] = time.time() + QUOTA_RETRY_SECONDS
+        job["deferred_reason"] = "Quota YouTube atteint — attente du reset"
+        job["next_retry_at"] = retry_at
         db.save(job)
         return
 
@@ -879,12 +1188,14 @@ def _handle_upload(job, cfg, db, notifier):
 
 def _handle_copyright_check(job, cfg, db, notifier):
     streamer = job["streamer"]
+    eff = resolve_job_options(job, cfg)
     opt_file = job.get("opt_file", "")
     video_id = job.get("yt_video_id", "")
     raw_title = job.get("raw_title", "Live")
     chat_gh_ref = job.get("chat_gh_ref")
+    already_mirrored = bool(job.get("already_mirrored"))
 
-    if not opt_file or not os.path.exists(opt_file):
+    if (not opt_file or not os.path.exists(opt_file)) and not already_mirrored:
         logging.info(f"[{streamer}] Fichier local deja absent pour check copyright ({video_id}), job termine.")
         db.mark_done(job)
         _sync_catalog_safe(db, job, cfg)
@@ -909,19 +1220,26 @@ def _handle_copyright_check(job, cfg, db, notifier):
 
     if state == "blocked":
         job["copyright_status"] = f"blocked ({reason})"
-        mirrors = upload_to_mirrors(opt_file, cfg, streamer, raw_title, video_id, chat_gh_ref=chat_gh_ref)
+        if already_mirrored:
+            logging.info(f"[{streamer}] VOD bloquee ({reason}), miroirs deja envoyes.")
+            db.mark_done(job)
+            _sync_catalog_safe(db, job, cfg)
+            return
+
+        targets = eff.get("mirror_targets") or ("transferit", "gofile")
+        mirrors = upload_to_mirrors(
+            opt_file, cfg, streamer, raw_title, video_id,
+            chat_gh_ref=chat_gh_ref, targets=targets,
+        )
         ti_url = mirrors.get("transferit")
         gf_url = mirrors.get("gofile")
         job["transferit_url"] = ti_url
         job["gofile_url"] = gf_url
 
-        links_lines = [
-            f"**YouTubeBlocked** : https://youtu.be/{video_id}",
-            f"**Transfer.it** : {ti_url or 'échec'}",
-            f"**Gofile** : {gf_url or 'échec'}",
-        ]
-        if chat_gh_ref:
-            links_lines.append(f"**Chat** : [TwChat:{chat_gh_ref}]")
+        links_lines = _format_mirror_links_lines(
+            video_id, ti_url, gf_url, targets,
+            chat_gh_ref=chat_gh_ref, include_yt_blocked=True,
+        )
 
         if ti_url or gf_url:
             job["mirrored_at"] = time.time()
@@ -942,9 +1260,10 @@ def _handle_copyright_check(job, cfg, db, notifier):
             db.mark_done(job)
             _sync_catalog_safe(db, job, cfg)
         else:
+            targets_label = " et ".join(t.capitalize() if t != "transferit" else "Transfer.it" for t in targets)
             msg = (
                 f"La VOD « {raw_title} » a été bloquée sur YouTube ({reason}), "
-                f"et les uploads miroirs Transfer.it et Gofile ont tous les deux échoué. "
+                f"et les uploads miroirs ({targets_label}) ont échoué. "
                 f"J'ai gardé la vidéo locale ({opt_file}) et mis le job en échec."
             )
             notifier.notify_error(
@@ -954,7 +1273,7 @@ def _handle_copyright_check(job, cfg, db, notifier):
                 error_detail=json.dumps(mirrors["errors"], ensure_ascii=False),
                 cooldown_seconds=0,
             )
-            db.move_to_failed(job, "copyright blocked and both mirrors failed")
+            db.move_to_failed(job, "copyright blocked and mirror upload failed")
         return
 
     checks = job.get("copyright_checks", 0) + 1
@@ -977,8 +1296,10 @@ def _handle_copyright_check(job, cfg, db, notifier):
 
 
 def _handle_force_mirror(job, cfg, db, notifier):
-    """Manually triggered mirror upload (Transfer.it + Gofile) from the web admin panel."""
+    """Manually triggered mirror upload (Transfer.it and/or Gofile) from the web admin panel."""
     streamer = job["streamer"]
+    eff = resolve_job_options(job, cfg)
+    targets = eff.get("mirror_targets") or ("transferit", "gofile")
     opt_file = job.get("opt_file", "")
     video_id = job.get("yt_video_id", "")
     raw_title = job.get("raw_title", "Live")
@@ -988,7 +1309,10 @@ def _handle_force_mirror(job, cfg, db, notifier):
         db.move_to_failed(job, "opt_file absent pour miroir manuel")
         return
 
-    mirrors = upload_to_mirrors(opt_file, cfg, streamer, raw_title, video_id, chat_gh_ref=chat_gh_ref)
+    mirrors = upload_to_mirrors(
+        opt_file, cfg, streamer, raw_title, video_id,
+        chat_gh_ref=chat_gh_ref, targets=targets,
+    )
     job["transferit_url"] = mirrors.get("transferit")
     job["gofile_url"] = mirrors.get("gofile")
     if job["transferit_url"] or job["gofile_url"]:
@@ -1000,30 +1324,52 @@ def _handle_force_mirror(job, cfg, db, notifier):
         db.move_to_failed(job, f"force mirror failed: {mirrors['errors']}")
 
 
+def _job_priority_rank(job, cfg):
+    """Lower rank runs first: copyright checks > force mirror > remux > download > normal upload > low upload."""
+    state = job.get("state", "pending_remux")
+    if state == "pending_copyright_check":
+        return 0
+    if state == "pending_force_mirror":
+        return 1
+    if state == "pending_remux":
+        return 2
+    if state == "pending_download":
+        return 3
+    if state == "pending_upload":
+        eff = resolve_job_options(job, cfg)
+        if eff["upload_priority"] == "low" and not job.get("bypass_priority_defer"):
+            return 5
+        return 4
+    return 6
+
+
 def upload_worker_loop(config_store, db, shutdown_event, notifier):
-    """Single sequential worker processing all jobs from SQLite (picks up web-enqueued jobs within 5s)."""
+    """Single sequential worker processing all jobs from SQLite with priority ordering."""
     logging.info("[UploadWorker] Demarre.")
     while not shutdown_event.is_set():
         try:
             cfg = config_store.get()
             jobs = db.list_jobs()
             now = time.time()
-            ready_job = None
+            ready_candidates = []
             next_wake = 5.0
 
             for job in jobs:
                 retry_at = job.get("next_retry_at", 0.0)
                 if retry_at <= now:
-                    ready_job = job
-                    break
-                wait_for = retry_at - now
-                if wait_for < next_wake:
-                    next_wake = wait_for
+                    ready_candidates.append(job)
+                else:
+                    wait_for = retry_at - now
+                    if wait_for < next_wake:
+                        next_wake = wait_for
 
-            if ready_job is None:
+            if not ready_candidates:
                 db.wakeup_event.wait(timeout=max(1.0, min(5.0, next_wake)))
                 db.wakeup_event.clear()
                 continue
+
+            ready_candidates.sort(key=lambda j: (_job_priority_rank(j, cfg), float(j.get("created_at") or 0.0)))
+            ready_job = ready_candidates[0]
 
             state = ready_job.get("state", "pending_remux")
             if state == "pending_download":

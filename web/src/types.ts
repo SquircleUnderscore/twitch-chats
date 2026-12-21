@@ -3,6 +3,7 @@ export interface StreamerInfo {
   text_color: string
   playlist_url: string
   vod_count: number
+  default_visible?: boolean
 }
 
 export interface VodEntry {
@@ -14,12 +15,14 @@ export interface VodEntry {
   duration_seconds: number
   thumbnail_url: string
   is_blocked: boolean
+  is_mirror_only?: boolean
   block_reason: string
   transferit_url?: string
   buzzheavier_url?: string
   gofile_url: string
   mirrored_at: number | null
   chat_gh_url: string
+  categories?: string[]
 }
 
 export interface CatalogData {

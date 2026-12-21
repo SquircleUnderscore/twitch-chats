@@ -15,17 +15,45 @@ from twitch_dvr.utils import USER_AGENT_GITHUB
 
 
 def _public_streamer_maps(cfg):
-    public_streamers = {}
+    """Return (public_groups, excluded_lower, display_map).
+
+    public_groups maps canonical display_name -> {text_color, playlist_id, default_visible, logins}.
+    display_map maps login.lower() -> canonical display_name.
+    """
+    public_groups = {}
     excluded_lower = set()
+    display_map = {}
+
     for name, scfg in (cfg.get("streamers") or {}).items():
-        include = bool(
-            scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True))
-        )
-        if include:
-            public_streamers[name] = scfg
-        else:
+        vis = scfg.get("public_visibility")
+        if vis not in ("default", "opt_in", "hidden"):
+            inc = bool(
+                scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True))
+            )
+            vis = "default" if inc else "hidden"
+        if vis == "hidden":
             excluded_lower.add(name.lower())
-    return public_streamers, excluded_lower
+            continue
+
+        display_name = (scfg.get("public_display_name") or name).strip() or name
+        display_map[name.lower()] = display_name
+        default_vis = vis == "default"
+        if display_name not in public_groups:
+            public_groups[display_name] = {
+                "name": display_name,
+                "text_color": scfg.get("text_color", "#a1a1aa"),
+                "playlist_id": (scfg.get("playlist_id") or "").strip(),
+                "default_visible": default_vis,
+                "logins": [name],
+            }
+        else:
+            grp = public_groups[display_name]
+            grp["logins"].append(name)
+            grp["default_visible"] = grp["default_visible"] or default_vis
+            if not grp["playlist_id"] and scfg.get("playlist_id"):
+                grp["playlist_id"] = scfg.get("playlist_id", "").strip()
+
+    return public_groups, excluded_lower, display_map
 
 
 def _format_chat_url(chat_gh_ref, github_repo):
@@ -44,11 +72,9 @@ def _format_chat_url(chat_gh_ref, github_repo):
 
 def build_public_catalog_payload(cfg, db):
     """Build a strictly public-safe JSON-serializable catalog payload."""
-    public_streamers, excluded_lower = _public_streamer_maps(cfg)
+    public_groups, excluded_lower, display_map = _public_streamer_maps(cfg)
     github_repo = (cfg.get("github_chat_repo") or "").strip()
     general_pid = (cfg.get("general_playlist_id") or "").strip()
-    stats = db.get_catalog_stats(excluded_streamers=excluded_lower)
-    by_lower = {k.lower(): v for k, v in stats["by_streamer"].items()}
 
     # Fetch all public rows (high limit; typical archive is hundreds-to-few-thousands of VODs)
     res = db.query_vod_catalog(
@@ -68,41 +94,49 @@ def build_public_catalog_payload(cfg, db):
         )
         rows.extend(more["items"])
 
-    streamers_list = []
-    for name, scfg in public_streamers.items():
-        pid = (scfg.get("playlist_id") or "").strip()
-        streamers_list.append({
-            "name": name,
-            "text_color": scfg.get("text_color", "#a1a1aa"),
-            "playlist_url": f"https://youtube.com/playlist?list={pid}" if pid else "",
-            "vod_count": int(by_lower.get(name.lower(), 0)),
-        })
-
+    counts_by_group = {}
     vods_list = []
     for row in rows:
         vid = (row.get("yt_video_id") or "").strip()
         if not vid:
             continue
-        is_blocked = bool(row.get("is_blocked"))
+        raw_streamer = (row.get("streamer") or "").strip()
+        canonical = display_map.get(raw_streamer.lower(), raw_streamer)
+        counts_by_group[canonical.lower()] = counts_by_group.get(canonical.lower(), 0) + 1
+        is_mirror_only = vid.startswith("mirror_")
+        is_blocked = bool(row.get("is_blocked")) or is_mirror_only
         chat_ref = (row.get("chat_gh_ref") or "").strip()
+        thumb_url = (row.get("thumbnail_url") or "").strip()
+        if not thumb_url and not is_mirror_only:
+            thumb_url = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
         vods_list.append({
             "yt_video_id": vid,
-            "streamer": row.get("streamer", ""),
+            "streamer": canonical,
             "title": row.get("title", ""),
             "date_str": row.get("date_str", ""),
             "published_at": float(row.get("published_at") or 0.0),
             "duration_seconds": int(row.get("duration_seconds") or 0),
-            "thumbnail_url": (
-                row.get("thumbnail_url")
-                or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
-            ),
+            "thumbnail_url": thumb_url,
             "is_blocked": is_blocked,
+            "is_mirror_only": is_mirror_only,
             "block_reason": row.get("block_reason", "") if is_blocked else "",
             "transferit_url": (row.get("transferit_url") or "").strip(),
             "buzzheavier_url": (row.get("buzzheavier_url") or "").strip(),
             "gofile_url": (row.get("gofile_url") or "").strip(),
             "mirrored_at": row.get("mirrored_at"),
             "chat_gh_url": _format_chat_url(chat_ref, github_repo),
+            "categories": list(row.get("categories") or []),
+        })
+
+    streamers_list = []
+    for display_name, grp in public_groups.items():
+        pid = grp["playlist_id"]
+        streamers_list.append({
+            "name": display_name,
+            "text_color": grp["text_color"],
+            "playlist_url": f"https://youtube.com/playlist?list={pid}" if pid else "",
+            "vod_count": int(counts_by_group.get(display_name.lower(), 0)),
+            "default_visible": bool(grp["default_visible"]),
         })
 
     return {

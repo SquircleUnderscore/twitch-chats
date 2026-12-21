@@ -5,7 +5,7 @@ const REASON_LABELS = {
   other: "Autre problème",
 }
 
-const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,64}$/
 
 async function sha256Hex(text) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))
@@ -128,11 +128,14 @@ export async function onRequestPost(context) {
   }
 
   const prefix = userId ? `<@${userId}> ` : ""
+  const isMirrorOnly = Boolean(vod.is_mirror_only) || videoId.startsWith("mirror_")
   const lines = [
     `${prefix}[${streamer}] Nouvelle demande pour « ${title} »`,
     `**Motif** : ${reasonLabel}`,
-    `**YouTube** : https://youtu.be/${videoId}`,
   ]
+  if (!isMirrorOnly) {
+    lines.push(`**YouTube** : https://youtu.be/${videoId}`)
+  }
   if (message) {
     lines.push(`**Message** : ${message.replace(/```/g, "'''")}`)
   }

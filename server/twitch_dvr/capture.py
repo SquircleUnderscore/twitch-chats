@@ -12,7 +12,13 @@ import time
 from twitch_dvr.chat import record_chat, track_chapters
 from twitch_dvr.thumbnail import get_video_duration
 from twitch_dvr.twitch_api import get_stream_title
-from twitch_dvr.utils import StreamMediaClock, _safe_remove, check_disk_space, sanitize_filename
+from twitch_dvr.utils import (
+    StreamMediaClock,
+    _safe_remove,
+    check_disk_space,
+    extract_categories_from_chapters,
+    sanitize_filename,
+)
 
 
 def _pump_streamlink_output(pipe, streamer, tail_buffer, media_clock=None):
@@ -76,7 +82,10 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
             min_bytes = int(cfg.get("min_recording_bytes", 5 * 1024 * 1024))
             max_hls_duration = cfg.get("max_hls_duration", "11h")
             chapter_poll = int(cfg.get("chapter_poll_seconds", 120))
-            enable_vtt = bool(cfg.get("enable_vtt_captions", True))
+            if scfg.get("enable_vtt_captions") is not None:
+                enable_vtt = bool(scfg["enable_vtt_captions"])
+            else:
+                enable_vtt = bool(cfg.get("enable_vtt_captions", True))
             concat_grace_seconds = max(0, int(cfg.get("concat_grace_seconds", 600)))
             max_concat_total_seconds = max(0, int(cfg.get("max_concat_total_seconds", 37800)))
             ffprobe_path = cfg["ffprobe_path"]
@@ -328,6 +337,12 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
             )
 
             if segments:
+                all_chapters = []
+                for s in segments:
+                    all_chapters.extend(s.get("chapters_list") or [])
+                cats = extract_categories_from_chapters(all_chapters)
+                if not cats and status.get("game_name"):
+                    cats = [str(status.get("game_name")).strip()]
                 job = {
                     "streamer": streamer,
                     "raw_title": session_title,
@@ -338,6 +353,7 @@ def record_streamer_loop(streamer, config_store, live_monitor, db, shutdown_even
                     "chat_gz_file": final_chat_gz_file if not is_kick else "",
                     "thumb_file": thumb_file,
                     "chapters_list": list(segments[0]["chapters_list"]),
+                    "categories": cats,
                     "segments": segments,
                     "state": "pending_remux",
                 }

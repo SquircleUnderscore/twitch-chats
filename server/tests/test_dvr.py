@@ -1421,3 +1421,251 @@ def test_kick_streamer_detection_isolation_and_description(tmp_path, monkeypatch
     assert client.post("/api/streamers", json={"name": "kick-user", "platform": "kick"}).status_code == 200
     s_map2 = {s["name"]: s for s in client.get("/api/streamers").json()["streamers"]}
     assert s_map2["kick-user"]["platform"] == "kick"
+
+
+def test_low_priority_quota_granular_options_opt_in_and_categories(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from twitch_dvr.catalog_export import build_public_catalog_payload
+    from twitch_dvr.public.app import create_public_app
+    from twitch_dvr.utils import extract_categories_from_chapters
+    from twitch_dvr.worker import (
+        _finalize_uploaded_job,
+        _handle_copyright_check,
+        _handle_upload,
+        _job_priority_rank,
+        evaluate_low_priority_upload,
+        resolve_job_options,
+    )
+    from twitch_dvr.youtube_import import extract_categories_from_description
+
+    cfg_path, env_path, root_dir = _make_test_env(tmp_path)
+    cfg = load_config(cfg_path)
+    cfg["low_priority_window_start_hour"] = 5
+    cfg["low_priority_safety_margin_units"] = 200
+    cfg["low_priority_reserve_units"] = 6500
+    cfg["streamers"]["maobigschlong"].update({
+        "upload_priority": "low",
+        "include_in_general_playlist": False,
+        "include_in_description": False,
+        "public_visibility": "opt_in",
+        "include_in_public_site": True,
+    })
+    cfg["streamers"]["maobigchelong"] = {
+        "platform": "kick",
+        "playlist_id": "PL_MAO",
+        "base_image": "mao.jpg",
+        "text_color": "#FF4DA6",
+        "bg_darken": 0.0,
+        "upload_priority": "low",
+        "include_in_general_playlist": False,
+        "include_in_description": False,
+        "public_visibility": "opt_in",
+        "include_in_public_site": True,
+        "public_display_name": "maobigschlong",
+        "enabled": True,
+    }
+    save_config(cfg, cfg_path)
+    cfg = load_config(cfg_path)
+    db = DVRDatabase(root_dir)
+    notifier = FakeNotifier()
+
+    # 1. Category extraction from chapters & descriptions
+    chaps = [
+        "00:00 [Just Chatting] Intro",
+        "01:15:00 [ELDEN RING] Boss fight",
+        "02:30:00 [Just Chatting] Debrief",
+    ]
+    assert extract_categories_from_chapters(chaps) == ["Just Chatting", "ELDEN RING"]
+    desc = build_youtube_description(cfg, "Test", "Zawa_Prod", "21-12-2026", chaps[:1])
+    assert "Catégorie : Just Chatting" in desc
+    assert extract_categories_from_description(desc) == ["Just Chatting"]
+    assert extract_categories_from_description("\n".join(chaps)) == ["Just Chatting", "ELDEN RING"]
+
+    # 2. Low-priority deferral logic (evening vs pre-reset window vs post-reset leftover vs priority active)
+    mao_job = {
+        "job_id": "mao_lp_1",
+        "streamer": "maobigschlong",
+        "raw_title": "Late Mao",
+        "date_str": "21-12-2026",
+        "state": "pending_upload",
+        "thumb_file": "t.jpg",
+        "created_at": datetime(2026, 12, 21, 20, 0, tzinfo=timezone.utc).timestamp(),
+    }
+    db.enqueue(mao_job)
+    eff_mao = resolve_job_options(mao_job, cfg)
+    assert eff_mao["upload_priority"] == "low"
+
+    # Priority ordering rank
+    zawa_job = {"streamer": "Zawa_Prod", "state": "pending_upload"}
+    assert _job_priority_rank(zawa_job, cfg) < _job_priority_rank(mao_job, cfg)
+
+    # Evening (21:00 UTC) -> defer until pre-reset window
+    act, until_ts, reason = evaluate_low_priority_upload(
+        mao_job, cfg, db, eff_mao, now_utc=datetime(2026, 12, 21, 21, 0, tzinfo=timezone.utc)
+    )
+    assert act == "defer" and "fenêtre" in reason.lower() and until_ts is not None
+
+    # Inside pre-reset window (05:30 local = 04:30 UTC in CET / check using local timezone)
+    local_tz = datetime.now().astimezone().tzinfo
+    q_now = db.get_today_quota_summary(now_utc=datetime(2026, 12, 21, 21, 0, tzinfo=timezone.utc))
+    next_reset_local = datetime.fromtimestamp(q_now["next_reset_ts"], tz=local_tz)
+    inside_window = next_reset_local.replace(hour=6, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    act, _, _ = evaluate_low_priority_upload(mao_job, cfg, db, eff_mao, now_utc=inside_window)
+    assert act == "proceed"
+
+    # Inside window but quota too low -> defer past reset
+    db.record_quota_usage(8500, "video_upload", streamer="Zawa_Prod")
+    act, until_ts, reason = evaluate_low_priority_upload(mao_job, cfg, db, eff_mao, now_utc=inside_window)
+    assert act == "defer" and "quota" in reason.lower() and until_ts > q_now["next_reset_ts"]
+
+    # Post-reset leftover job with plenty of quota remaining (reserve >= 6500) -> proceed
+    post_reset = (next_reset_local.replace(hour=10, minute=0, second=0, microsecond=0)).astimezone(timezone.utc)
+    act, _, _ = evaluate_low_priority_upload(mao_job, cfg, db, eff_mao, now_utc=post_reset)
+    assert act == "proceed"
+
+    # Active high-priority streamer live -> defer
+    db.upsert_live_status("Zawa_Prod", is_live=True, phase="recording")
+    with db._connect() as conn:
+        conn.execute("UPDATE live_status SET updated_at = ? WHERE streamer = 'Zawa_Prod'", (post_reset.timestamp(),))
+    act, _, reason = evaluate_low_priority_upload(mao_job, cfg, db, eff_mao, now_utc=post_reset)
+    assert act == "defer" and "Zawa_Prod" in reason
+    db.upsert_live_status("Zawa_Prod", is_live=False, phase="idle")
+
+    # Manual force_upload_now bypasses deferral
+    db.force_upload_now("mao_lp_1")
+    mao_forced = db.get_job("mao_lp_1")
+    assert mao_forced["bypass_priority_defer"] is True
+    assert evaluate_low_priority_upload(mao_forced, cfg, db, eff_mao, now_utc=datetime(2026, 12, 21, 21, 0, tzinfo=timezone.utc))[0] == "proceed"
+
+    # 3. Granular options: mirror-only (1 target: gofile), local-only (keeps mp4), always-mirror
+    mp4_mo = tmp_path / "mirror_only.mp4"
+    mp4_mo.write_bytes(b"mp4data")
+    mo_job = {
+        "job_id": "mo_1",
+        "streamer": "maobigschlong",
+        "raw_title": "No YT Mirror Only",
+        "date_str": "21-12-2026",
+        "opt_file": str(mp4_mo),
+        "state": "pending_upload",
+        "categories": ["Cinéma"],
+        "overrides": {
+            "upload_to_youtube": False,
+            "mirror_mode": "always",
+            "mirror_transferit": False,
+            "mirror_gofile": True,
+        },
+    }
+    db.enqueue(mo_job)
+    seen_targets = []
+    def fake_upload_mirrors(*a, **k):
+        seen_targets.append(k.get("targets"))
+        return {"transferit": None, "gofile": "https://gofile.io/d/onlygf", "errors": {}}
+    monkeypatch.setattr("twitch_dvr.worker.upload_to_mirrors", fake_upload_mirrors)
+    _handle_upload(mo_job, cfg, db, notifier)
+    assert seen_targets == [("gofile",)]
+    assert db.get_job("mo_1")["state"] == "done"
+    assert not mp4_mo.exists()
+    assert db.get_vod("mirror_mo_1")["gofile_url"] == "https://gofile.io/d/onlygf"
+    assert db.get_vod("mirror_mo_1")["categories"] == ["Cinéma"]
+
+    # Local-only keeps .mp4 on disk!
+    mp4_lo = tmp_path / "local_only.mp4"
+    mp4_lo.write_bytes(b"localmp4")
+    lo_job = {
+        "job_id": "lo_1",
+        "streamer": "Zawa_Prod",
+        "raw_title": "Local Keep",
+        "date_str": "21-12-2026",
+        "opt_file": str(mp4_lo),
+        "state": "pending_upload",
+        "overrides": {"upload_to_youtube": False, "mirror_mode": "never"},
+    }
+    db.enqueue(lo_job)
+    _handle_upload(lo_job, cfg, db, notifier)
+    assert db.get_job("lo_1")["state"] == "done"
+    assert mp4_lo.exists()
+
+    # Always-mirror + YouTube: uploads mirrors immediately, skips duplicate upload on copyright block
+    mp4_am = tmp_path / "always_m.mp4"
+    mp4_am.write_bytes(b"amdata")
+    am_job = {
+        "job_id": "am_1",
+        "streamer": "Zawa_Prod",
+        "raw_title": "Always Mirror",
+        "date_str": "21-12-2026",
+        "opt_file": str(mp4_am),
+        "state": "pending_copyright_check",
+        "overrides": {"mirror_mode": "always", "mirror_transferit": True, "mirror_gofile": True},
+    }
+    db.enqueue(am_job)
+    _finalize_uploaded_job(
+        am_job, cfg, db, notifier, "ytAM123", None, str(mp4_am), "", "", "",
+        eff=resolve_job_options(am_job, cfg),
+    )
+    saved_am = db.get_job("am_1")
+    assert saved_am["already_mirrored"] is True
+    assert not mp4_am.exists()
+    call_count_before = len(seen_targets)
+    monkeypatch.setattr("twitch_dvr.worker.check_youtube_video_status", lambda *a, **k: ("blocked", "Bloque FR"))
+    _handle_copyright_check(saved_am, cfg, db, notifier)
+    assert len(seen_targets) == call_count_before  # no duplicate mirror upload!
+    assert db.get_job("am_1")["state"] == "done"
+
+    # 4. Opt-in grouping (maobigschlong + maobigchelong) + category filter in catalog_export & public API
+    now_ts = time.time()
+    db.upsert_vod_catalog({
+        "yt_video_id": "pub_z_1",
+        "streamer": "Zawa_Prod",
+        "title": "Elden Run",
+        "published_at": now_ts,
+        "categories": ["Elden Ring"],
+    })
+    db.upsert_vod_catalog({
+        "yt_video_id": "pub_mao_tw",
+        "streamer": "maobigschlong",
+        "title": "Mao Twitch",
+        "published_at": now_ts - 10,
+        "categories": ["Just Chatting"],
+    })
+    db.upsert_vod_catalog({
+        "yt_video_id": "pub_mao_kick",
+        "streamer": "maobigchelong",
+        "title": "Mao Kick",
+        "published_at": now_ts - 20,
+        "categories": ["Cinéma"],
+    })
+
+    cat_payload = build_public_catalog_payload(cfg, db)
+    s_by_name = {s["name"]: s for s in cat_payload["streamers"]}
+    assert "maobigchelong" not in s_by_name
+    assert s_by_name["maobigschlong"]["default_visible"] is False
+    assert s_by_name["maobigschlong"]["vod_count"] == 3  # mo_1 + pub_mao_tw + pub_mao_kick
+    assert s_by_name["Zawa_Prod"]["default_visible"] is True
+
+    pub_app = create_public_app(config_path=cfg_path, env_path=env_path, notifier=notifier)
+    pub_client = TestClient(pub_app, client=("127.0.0.1", 50000))
+    # Default view hides opt_in Mao
+    def_vods = pub_client.get("/api/public/vods").json()
+    assert all(v["streamer"] != "maobigschlong" for v in def_vods["items"])
+    # Selecting maobigschlong returns both Twitch + Kick grouped under maobigschlong
+    mao_vods = pub_client.get("/api/public/vods?streamer=maobigschlong").json()
+    assert mao_vods["total"] == 3
+    # Unicode category filter works
+    cin_vods = pub_client.get("/api/public/vods?streamer=maobigschlong&category=Cin%C3%A9ma").json()
+    assert cin_vods["total"] == 2  # mo_1 + pub_mao_kick
+    # Admin API force-upload & settings
+    monkeypatch.delenv("WEB_ADMIN_PASSWORD", raising=False)
+    admin_app = create_app(config_path=cfg_path, env_path=env_path)
+    admin_client = TestClient(admin_app)
+    s_upd = admin_client.put("/api/settings", json={"low_priority_window_start_hour": 4, "low_priority_reserve_units": 6000})
+    assert s_upd.status_code == 200 and s_upd.json()["settings"]["low_priority_window_start_hour"] == 4
+    r_ov = admin_client.post(
+        "/api/rattrapage/twitch-vod",
+        json={
+            "streamer": "maobigchelong",
+            "vod_url": "https://kick.com/maobigchelong/videos/abc-123",
+            "overrides": {"upload_to_youtube": False, "mirror_mode": "always", "mirror_gofile": True},
+        },
+    )
+    assert r_ov.status_code == 200
+    assert r_ov.json()["job"]["overrides"]["upload_to_youtube"] is False

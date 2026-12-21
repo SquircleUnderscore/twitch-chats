@@ -86,6 +86,7 @@ export default function App() {
   const [query, setQuery] = useState("")
   const [streamer, setStreamer] = useState("")
   const [status, setStatus] = useState<StatusFilter>("all")
+  const [category, setCategory] = useState("")
   const [year, setYear] = useState("")
   const [sort, setSort] = useState<SortMode>("newest")
   const [page, setPage] = useState(1)
@@ -147,31 +148,84 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [])
 
+  const defaultStreamers = useMemo(
+    () => (catalog?.streamers || []).filter((s) => s.default_visible !== false),
+    [catalog]
+  )
+
+  const optInStreamers = useMemo(
+    () => (catalog?.streamers || []).filter((s) => s.default_visible === false),
+    [catalog]
+  )
+
+  const defaultVisibleSet = useMemo(() => {
+    const set = new Set<string>()
+    for (const s of defaultStreamers) set.add(s.name.toLowerCase())
+    return set
+  }, [defaultStreamers])
+
+  const defaultVodCount = useMemo(() => {
+    const source = catalog?.vods || []
+    if (defaultVisibleSet.size === 0) return source.length
+    return source.filter((v) => defaultVisibleSet.has(v.streamer.toLowerCase())).length
+  }, [catalog, defaultVisibleSet])
+
+  const scopedVods = useMemo(() => {
+    const source = catalog?.vods || []
+    if (streamer) {
+      return source.filter((v) => v.streamer.toLowerCase() === streamer.toLowerCase())
+    }
+    if (defaultVisibleSet.size > 0) {
+      return source.filter((v) => defaultVisibleSet.has(v.streamer.toLowerCase()))
+    }
+    return source
+  }, [catalog, streamer, defaultVisibleSet])
+
   const availableYears = useMemo(() => {
     const yrs = new Set<string>()
-    for (const v of catalog?.vods || []) {
+    for (const v of scopedVods) {
       const y = extractYear(v)
       if (y) yrs.add(y)
     }
     return Array.from(yrs).sort((a, b) => b.localeCompare(a))
-  }, [catalog])
+  }, [scopedVods])
+
+  const availableCategories = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>()
+    for (const v of scopedVods) {
+      for (const c of v.categories || []) {
+        const clean = String(c || "").trim()
+        if (!clean) continue
+        const key = clean.toLowerCase()
+        const prev = counts.get(key)
+        if (prev) prev.count += 1
+        else counts.set(key, { label: clean, count: 1 })
+      }
+    }
+    return Array.from(counts.values())
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+      .map((x) => x.label)
+  }, [scopedVods])
 
   const filteredVods = useMemo(() => {
-    const source = catalog?.vods || []
     const tokens = query
       .trim()
       .toLowerCase()
       .split(/\s+/)
       .filter(Boolean)
 
-    const out = source.filter((v) => {
-      if (streamer && v.streamer.toLowerCase() !== streamer.toLowerCase()) return false
+    const out = scopedVods.filter((v) => {
       if (status === "available" && v.is_blocked) return false
       if (status === "blocked" && !v.is_blocked) return false
       if (status === "with_chat" && !v.chat_gh_url) return false
+      if (category) {
+        const target = category.toLowerCase()
+        if (!(v.categories || []).some((c) => c.toLowerCase() === target)) return false
+      }
       if (year && extractYear(v) !== year) return false
       if (tokens.length > 0) {
-        const hay = `${v.title} ${v.streamer} ${v.date_str}`.toLowerCase()
+        const catsText = (v.categories || []).join(" ")
+        const hay = `${v.title} ${v.streamer} ${v.date_str} ${catsText}`.toLowerCase()
         for (const tok of tokens) {
           if (!hay.includes(tok)) return false
         }
@@ -186,7 +240,7 @@ export default function App() {
       return [...out].sort((a, b) => b.duration_seconds - a.duration_seconds || b.published_at - a.published_at)
     }
     return [...out].sort((a, b) => b.published_at - a.published_at)
-  }, [catalog, query, streamer, status, year, sort])
+  }, [scopedVods, query, status, category, year, sort])
 
   const totalPages = Math.max(1, Math.ceil(filteredVods.length / PER_PAGE))
   const safePage = Math.min(page, totalPages)
@@ -196,13 +250,17 @@ export default function App() {
   }, [filteredVods, safePage])
 
   const activeFilterCount =
-    (status !== "all" ? 1 : 0) + (year !== "" ? 1 : 0) + (sort !== "newest" ? 1 : 0)
+    (status !== "all" ? 1 : 0) +
+    (category !== "" ? 1 : 0) +
+    (year !== "" ? 1 : 0) +
+    (sort !== "newest" ? 1 : 0)
   const hasAnyFilter = Boolean(query.trim() || streamer || activeFilterCount > 0)
 
   function resetAll() {
     setQuery("")
     setStreamer("")
     setStatus("all")
+    setCategory("")
     setYear("")
     setSort("newest")
     setPage(1)
@@ -348,16 +406,17 @@ export default function App() {
                   Tous
                 </span>
                 <span className="tabular-nums text-muted-foreground">
-                  {catalog?.vods.length ?? 0}
+                  {defaultVodCount}
                 </span>
               </button>
               <Separator className="my-1" />
-              {(catalog?.streamers || []).map((s) => (
+              {defaultStreamers.map((s) => (
                 <button
                   key={s.name}
                   type="button"
                   onClick={() => {
                     setStreamer(s.name)
+                    setCategory("")
                     setPage(1)
                     setStreamerOpen(false)
                   }}
@@ -378,6 +437,41 @@ export default function App() {
                   <span className="ml-2 tabular-nums text-muted-foreground">{s.vod_count}</span>
                 </button>
               ))}
+              {optInStreamers.length > 0 && (
+                <>
+                  <Separator className="my-1" />
+                  <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Autres
+                  </div>
+                  {optInStreamers.map((s) => (
+                    <button
+                      key={s.name}
+                      type="button"
+                      onClick={() => {
+                        setStreamer(s.name)
+                        setCategory("")
+                        setPage(1)
+                        setStreamerOpen(false)
+                      }}
+                      className={cn(
+                        "flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-xs hover:bg-accent",
+                        streamer === s.name && "bg-accent font-medium"
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Check
+                          className={cn(
+                            "h-3.5 w-3.5 shrink-0",
+                            streamer === s.name ? "opacity-100" : "opacity-0"
+                          )}
+                        />
+                        <span className="truncate">{s.name}</span>
+                      </span>
+                      <span className="ml-2 tabular-nums text-muted-foreground">{s.vod_count}</span>
+                    </button>
+                  ))}
+                </>
+              )}
             </PopoverContent>
           </Popover>
 
@@ -433,6 +527,30 @@ export default function App() {
                 </div>
               </div>
 
+              {availableCategories.length > 0 && (
+                <div className="space-y-1.5">
+                  <label htmlFor="flt-category" className="text-[11px] font-medium text-muted-foreground">
+                    Catégorie
+                  </label>
+                  <select
+                    id="flt-category"
+                    value={category}
+                    onChange={(e) => {
+                      setCategory(e.target.value)
+                      setPage(1)
+                    }}
+                    className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <option value="">Toutes</option>
+                    {availableCategories.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {availableYears.length > 0 && (
                 <div className="space-y-1.5">
                   <label htmlFor="flt-year" className="text-[11px] font-medium text-muted-foreground">
@@ -483,6 +601,7 @@ export default function App() {
                   className="w-full justify-center text-xs text-muted-foreground"
                   onClick={() => {
                     setStatus("all")
+                    setCategory("")
                     setYear("")
                     setSort("newest")
                     setPage(1)
@@ -524,12 +643,15 @@ export default function App() {
         ) : (
           <div className="divide-y divide-border rounded-lg border border-border bg-card">
             {pageItems.map((vod) => {
-              const ytUrl = `https://youtu.be/${encodeURIComponent(vod.yt_video_id)}`
+              const isMirrorOnly = Boolean(vod.is_mirror_only) || vod.yt_video_id.startsWith("mirror_")
+              const ytUrl = isMirrorOnly ? "" : `https://youtu.be/${encodeURIComponent(vod.yt_video_id)}`
+              const primaryHref = ytUrl || safeHttpsUrl(vod.transferit_url) || safeHttpsUrl(vod.gofile_url) || "#"
               const thumbUrl = safeHttpsUrl(vod.thumbnail_url)
               const tiUrl = safeHttpsUrl(vod.transferit_url)
               const bhUrl = safeHttpsUrl(vod.buzzheavier_url)
               const gfUrl = safeHttpsUrl(vod.gofile_url)
               const chatUrl = safeHttpsUrl(vod.chat_gh_url)
+              const firstCat = (vod.categories || [])[0] || ""
               const dur = formatDuration(vod.duration_seconds)
               const tiCd = tiUrl
                 ? mirrorCountdown(vod.mirrored_at, TRANSFERIT_RETENTION_DAYS)
@@ -549,7 +671,7 @@ export default function App() {
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-3.5">
                     <a
-                      href={ytUrl}
+                      href={primaryHref}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="relative aspect-video w-28 shrink-0 overflow-hidden rounded border border-border/60 bg-muted sm:w-32"
@@ -572,7 +694,7 @@ export default function App() {
 
                     <div className="min-w-0 flex-1">
                       <a
-                        href={ytUrl}
+                        href={primaryHref}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="line-clamp-2 text-sm font-medium leading-snug text-foreground hover:underline sm:line-clamp-1"
@@ -588,10 +710,22 @@ export default function App() {
                             <span className="tabular-nums">{vod.date_str}</span>
                           </>
                         )}
-                        {vod.is_blocked && (
+                        {firstCat && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="truncate">{firstCat}</span>
+                          </>
+                        )}
+                        {vod.is_blocked && !isMirrorOnly && (
                           <>
                             <span aria-hidden="true">·</span>
                             <span className="text-destructive">Bloqué</span>
+                          </>
+                        )}
+                        {isMirrorOnly && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>Miroir uniquement</span>
                           </>
                         )}
                       </div>
@@ -600,7 +734,7 @@ export default function App() {
 
                   {/* Uniform monochrome actions */}
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:flex-nowrap">
-                    {!vod.is_blocked && (
+                    {!vod.is_blocked && ytUrl && (
                       <Button variant="outline" size="sm" className="font-normal" asChild>
                         <a href={ytUrl} target="_blank" rel="noopener noreferrer">
                           YouTube
@@ -661,16 +795,20 @@ export default function App() {
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem asChild>
-                          <a href={ytUrl} target="_blank" rel="noopener noreferrer">
-                            <ExternalLink className="h-3.5 w-3.5" />
-                            Ouvrir sur YouTube
-                          </a>
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onSelect={() => copyLink(ytUrl)}>
-                          <Copy className="h-3.5 w-3.5" />
-                          Copier le lien
-                        </DropdownMenuItem>
+                        {ytUrl && (
+                          <DropdownMenuItem asChild>
+                            <a href={ytUrl} target="_blank" rel="noopener noreferrer">
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              Ouvrir sur YouTube
+                            </a>
+                          </DropdownMenuItem>
+                        )}
+                        {primaryHref !== "#" && (
+                          <DropdownMenuItem onSelect={() => copyLink(primaryHref)}>
+                            <Copy className="h-3.5 w-3.5" />
+                            Copier le lien
+                          </DropdownMenuItem>
+                        )}
                         <DropdownMenuItem
                           disabled={isRequested}
                           onSelect={() => setReqVod(vod)}

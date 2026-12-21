@@ -18,6 +18,7 @@ import urllib.request
 from twitch_dvr.config import DEFAULT_CONFIG_PATH, load_config
 from twitch_dvr.db import DVRDatabase
 from twitch_dvr.mirrors import _load_youtube_access_token
+from twitch_dvr.utils import extract_categories_from_chapters
 
 _TITLE_PATTERN = re.compile(
     r"^(?P<title>.+?)\s*\|\s*(?P<streamer>[A-Za-z0-9_]+)\s*\((?P<date>\d{2}-\d{2}-\d{4})\)\s*$"
@@ -43,6 +44,33 @@ def parse_iso8601_duration(iso_str):
     minutes = int(m.group("minutes") or 0)
     seconds = int(m.group("seconds") or 0)
     return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+_DESC_CAT_RE = re.compile(r"^Cat[ée]gories?\s*:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def extract_categories_from_description(description):
+    """Extract deduplicated categories/games from YouTube description ('Catégorie(s) :' and chapter lines)."""
+    if not description:
+        return []
+    text = str(description)
+    seen = set()
+    cats = []
+
+    def _add(val):
+        cs = str(val or "").strip()
+        if cs and cs.lower() not in seen:
+            seen.add(cs.lower())
+            cats.append(cs)
+
+    for m in _DESC_CAT_RE.finditer(text):
+        for part in m.group(1).split(","):
+            _add(part)
+
+    for ch_cat in extract_categories_from_chapters(text.splitlines()):
+        _add(ch_cat)
+
+    return cats
 
 
 def extract_chat_gh_ref(description):
@@ -276,14 +304,21 @@ def import_youtube_catalog(cfg, db, progress_cb=None):
 
     excluded_lower = set()
     public_playlists = []
+    seen_pids = set()
     for name, scfg in streamers_cfg.items():
-        include = bool(scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True)))
+        vis = scfg.get("public_visibility")
+        if vis is not None:
+            include = vis != "hidden"
+        else:
+            include = bool(scfg.get("include_in_public_site", scfg.get("include_in_general_playlist", True)))
         if not include:
             excluded_lower.add(name.lower())
             continue
         pid = (scfg.get("playlist_id") or "").strip()
-        if pid:
-            public_playlists.append((name, pid))
+        if pid and pid not in seen_pids:
+            seen_pids.add(pid)
+            attr_name = (scfg.get("public_display_name") or name).strip() or name
+            public_playlists.append((attr_name, pid))
 
     general_playlist_id = (cfg.get("general_playlist_id") or "").strip()
 
@@ -411,6 +446,7 @@ def import_youtube_catalog(cfg, db, progress_cb=None):
             duration_sec = parse_iso8601_duration(content.get("duration") or "")
             thumb_url = pick_best_thumbnail(snippet.get("thumbnails"), vid)
             chat_gh_ref = extract_chat_gh_ref(description)
+            categories = extract_categories_from_description(description)
 
             published_at = _parse_iso_timestamp(pub_iso)
             if published_at <= 0 and date_str:
@@ -433,6 +469,7 @@ def import_youtube_catalog(cfg, db, progress_cb=None):
                 "is_blocked": is_blocked,
                 "block_reason": block_reason,
                 "chat_gh_ref": chat_gh_ref,
+                "categories": categories,
             })
             summary["imported"] += 1
 
