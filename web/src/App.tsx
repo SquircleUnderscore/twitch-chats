@@ -384,7 +384,7 @@ export default function App() {
                   streamer ? "text-foreground" : "text-muted-foreground"
                 )}
               >
-                <span className="max-w-[96px] truncate">{streamer || "Streamer"}</span>
+                <span className="max-w-[116px] truncate">{streamer || "Zawa Général"}</span>
                 <ChevronDown className="h-3.5 w-3.5 opacity-60" />
               </Button>
             </PopoverTrigger>
@@ -393,6 +393,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setStreamer("")
+                  setCategory("")
                   setPage(1)
                   setStreamerOpen(false)
                 }}
@@ -403,13 +404,12 @@ export default function App() {
               >
                 <span className="flex items-center gap-2">
                   <Check className={cn("h-3.5 w-3.5", streamer === "" ? "opacity-100" : "opacity-0")} />
-                  Tous
+                  Zawa Général
                 </span>
                 <span className="tabular-nums text-muted-foreground">
                   {defaultVodCount}
                 </span>
               </button>
-              <Separator className="my-1" />
               {defaultStreamers.map((s) => (
                 <button
                   key={s.name}
@@ -651,7 +651,7 @@ export default function App() {
               const bhUrl = safeHttpsUrl(vod.buzzheavier_url)
               const gfUrl = safeHttpsUrl(vod.gofile_url)
               const chatUrl = safeHttpsUrl(vod.chat_gh_url)
-              const firstCat = (vod.categories || [])[0] || ""
+              const firstCat = (vod.categories || []).find((c) => c.trim().toLowerCase() !== "just chatting") || ""
               const dur = formatDuration(vod.duration_seconds)
               const tiCd = tiUrl
                 ? mirrorCountdown(vod.mirrored_at, TRANSFERIT_RETENTION_DAYS)
