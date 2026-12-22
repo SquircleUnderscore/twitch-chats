@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Copy,
   Download,
   ExternalLink,
   Flag,
@@ -381,20 +380,6 @@ export default function App() {
     return filteredVods.slice(start, start + perPage)
   }, [filteredVods, safePage, perPage])
 
-  const announcementText = (catalog?.announcement || "").trim()
-  const showAnnouncement = Boolean(
-    announcementText && dismissedAnnouncement !== announcementText
-  )
-
-  function dismissAnnouncement() {
-    setDismissedAnnouncement(announcementText)
-    try {
-      localStorage.setItem(STORAGE_DISMISSED_ANNOUNCEMENT_KEY, announcementText)
-    } catch {
-      // ignore storage errors
-    }
-  }
-
   const activeFilterCount =
     (status !== "all" ? 1 : 0) +
     (category !== "" ? 1 : 0) +
@@ -431,12 +416,20 @@ export default function App() {
     })
   }
 
-  async function copyLink(url: string) {
+  const announcementText = (catalog?.announcement || "").trim()
+  const announcementLines = announcementText ? announcementText.split(/\r?\n/) : []
+  const announcementFirstLine = announcementLines[0] || ""
+  const announcementRest = announcementLines.slice(1).join("\n").trim()
+  const showAnnouncement = Boolean(
+    announcementText && dismissedAnnouncement !== announcementText
+  )
+
+  function dismissAnnouncement() {
+    setDismissedAnnouncement(announcementText)
     try {
-      await navigator.clipboard.writeText(url)
-      showToast("Lien copié.")
+      localStorage.setItem(STORAGE_DISMISSED_ANNOUNCEMENT_KEY, announcementText)
     } catch {
-      showToast("Impossible de copier le lien.", true)
+      // ignore storage errors
     }
   }
 
@@ -493,8 +486,17 @@ export default function App() {
         {showAnnouncement && (
           <div className="mb-3 flex items-start justify-between gap-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
             <div className="flex min-w-0 items-start gap-2">
-              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span className="leading-relaxed">{announcementText}</span>
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-500 dark:text-orange-400" />
+              <div className="min-w-0 leading-relaxed">
+                <div className="font-medium text-orange-500 dark:text-orange-400">
+                  {announcementFirstLine}
+                </div>
+                {announcementRest && (
+                  <div className="mt-0.5 whitespace-pre-line text-muted-foreground">
+                    {announcementRest}
+                  </div>
+                )}
+              </div>
             </div>
             <button
               type="button"
@@ -912,7 +914,7 @@ export default function App() {
                   {/* Uniform monochrome actions */}
                   <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:flex-nowrap">
                     {!vod.is_blocked && ytUrl && (
-                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                      <Button variant="outline" size="sm" className="bg-zinc-200/75 font-normal hover:bg-zinc-200 dark:bg-zinc-800/90 dark:hover:bg-zinc-700/90" asChild>
                         <a href={ytUrl} target="_blank" rel="noopener noreferrer">
                           YouTube
                         </a>
@@ -920,7 +922,7 @@ export default function App() {
                     )}
 
                     {vod.is_blocked && tiUrl && (
-                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                      <Button variant="outline" size="sm" className="bg-zinc-200/75 font-normal hover:bg-zinc-200 dark:bg-zinc-800/90 dark:hover:bg-zinc-700/90" asChild>
                         <a href={tiUrl} target="_blank" rel="noopener noreferrer">
                           Transfer.it
                           {tiCd && (
@@ -931,7 +933,7 @@ export default function App() {
                     )}
 
                     {vod.is_blocked && bhUrl && (
-                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                      <Button variant="outline" size="sm" className="bg-zinc-200/75 font-normal hover:bg-zinc-200 dark:bg-zinc-800/90 dark:hover:bg-zinc-700/90" asChild>
                         <a href={bhUrl} target="_blank" rel="noopener noreferrer">
                           Buzzheavier
                           {bhCd && (
@@ -942,7 +944,7 @@ export default function App() {
                     )}
 
                     {vod.is_blocked && gfUrl && (
-                      <Button variant="outline" size="sm" className="font-normal" asChild>
+                      <Button variant="outline" size="sm" className="bg-zinc-200/75 font-normal hover:bg-zinc-200 dark:bg-zinc-800/90 dark:hover:bg-zinc-700/90" asChild>
                         <a href={gfUrl} target="_blank" rel="noopener noreferrer">
                           Gofile
                           {gfCd && (
@@ -978,12 +980,6 @@ export default function App() {
                               <Download className="h-3.5 w-3.5" />
                               Télécharger le chat
                             </a>
-                          </DropdownMenuItem>
-                        )}
-                        {primaryHref !== "#" && (
-                          <DropdownMenuItem onSelect={() => copyLink(primaryHref)}>
-                            <Copy className="h-3.5 w-3.5" />
-                            Copier le lien
                           </DropdownMenuItem>
                         )}
                         <DropdownMenuItem
