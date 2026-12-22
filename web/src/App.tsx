@@ -25,7 +25,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Separator } from "@/components/ui/separator"
 import { RequestDialog } from "@/components/RequestDialog"
 import { cn } from "@/lib/utils"
-import type { CatalogData, SortMode, StatusFilter, VodEntry } from "@/types"
+import type { CatalogData, SortMode, StatusFilter, TitleHistoryEntry, VodEntry } from "@/types"
 
 const PER_PAGE = 30
 const STORAGE_REQUESTS_KEY = "vod_requested_ids"
@@ -71,6 +71,117 @@ function extractYear(vod: VodEntry): string {
     return String(new Date(vod.published_at * 1000).getUTCFullYear())
   }
   return ""
+}
+
+function TitleHistoryBadge({
+  history,
+  ytVideoId,
+  isMirrorOnly,
+}: {
+  history: TitleHistoryEntry[]
+  ytVideoId: string
+  isMirrorOnly: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const leaveTimer = useRef<number | null>(null)
+
+  function cancelClose() {
+    if (leaveTimer.current) {
+      window.clearTimeout(leaveTimer.current)
+      leaveTimer.current = null
+    }
+  }
+
+  function scheduleClose() {
+    cancelClose()
+    leaveTimer.current = window.setTimeout(() => setOpen(false), 120)
+  }
+
+  useEffect(() => {
+    return () => cancelClose()
+  }, [])
+
+  if (history.length <= 1) return null
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          onMouseEnter={() => {
+            cancelClose()
+            setOpen(true)
+          }}
+          onMouseLeave={scheduleClose}
+          onClick={(e) => {
+            e.stopPropagation()
+            setOpen((prev) => !prev)
+          }}
+          aria-label={`Historique des titres (${history.length})`}
+          className="inline-flex shrink-0 items-center rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        >
+          1/{history.length}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        sideOffset={6}
+        onMouseEnter={cancelClose}
+        onMouseLeave={scheduleClose}
+        className="w-80 p-2.5 sm:w-96"
+      >
+        <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">
+          Historique des titres ({history.length})
+        </div>
+        <div className="space-y-1.5">
+          {history.map((entry, idx) => {
+            const catLabel =
+              entry.category && entry.category.trim().toLowerCase() !== "just chatting"
+                ? entry.category.trim()
+                : ""
+            const tsHref =
+              !isMirrorOnly && ytVideoId
+                ? `https://youtu.be/${encodeURIComponent(ytVideoId)}?t=${Math.max(0, Math.floor(entry.seconds || 0))}`
+                : ""
+            return (
+              <div
+                key={`${entry.seconds}-${idx}`}
+                className="flex items-start gap-2 rounded-sm px-1.5 py-1 text-xs hover:bg-muted/50"
+              >
+                <span className="mt-0.5 shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {idx + 1}/{history.length}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                    {tsHref ? (
+                      <a
+                        href={tsHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-[11px] tabular-nums text-muted-foreground hover:text-foreground hover:underline"
+                      >
+                        {entry.time}
+                      </a>
+                    ) : (
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {entry.time}
+                      </span>
+                    )}
+                    {catLabel && (
+                      <span className="truncate text-[10px] text-muted-foreground/80">
+                        · {catLabel}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 leading-snug text-foreground">{entry.title}</div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </PopoverContent>
+    </Popover>
+  )
 }
 
 export default function App() {
@@ -225,7 +336,8 @@ export default function App() {
       if (year && extractYear(v) !== year) return false
       if (tokens.length > 0) {
         const catsText = (v.categories || []).join(" ")
-        const hay = `${v.title} ${v.streamer} ${v.date_str} ${catsText}`.toLowerCase()
+        const histText = (v.title_history || []).map((h) => h.title).join(" ")
+        const hay = `${v.title} ${histText} ${v.streamer} ${v.date_str} ${catsText}`.toLowerCase()
         for (const tok of tokens) {
           if (!hay.includes(tok)) return false
         }
@@ -651,7 +763,11 @@ export default function App() {
               const bhUrl = safeHttpsUrl(vod.buzzheavier_url)
               const gfUrl = safeHttpsUrl(vod.gofile_url)
               const chatUrl = safeHttpsUrl(vod.chat_gh_url)
-              const firstCat = (vod.categories || []).find((c) => c.trim().toLowerCase() !== "just chatting") || ""
+              const displayCats = (vod.categories || []).filter(
+                (c) => c.trim().toLowerCase() !== "just chatting"
+              )
+              const catText = displayCats.slice(0, 2).join(", ")
+              const titleHistory = vod.title_history || []
               const dur = formatDuration(vod.duration_seconds)
               const tiCd = tiUrl
                 ? mirrorCountdown(vod.mirrored_at, TRANSFERIT_RETENTION_DAYS)
@@ -693,15 +809,24 @@ export default function App() {
                     </a>
 
                     <div className="min-w-0 flex-1">
-                      <a
-                        href={primaryHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="line-clamp-2 text-sm font-medium leading-snug text-foreground hover:underline sm:line-clamp-1"
-                        title={vod.title}
-                      >
-                        {vod.title}
-                      </a>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <a
+                          href={primaryHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-w-0 line-clamp-2 text-sm font-medium leading-snug text-foreground hover:underline sm:line-clamp-1"
+                          title={vod.title}
+                        >
+                          {vod.title}
+                        </a>
+                        {titleHistory.length > 1 && (
+                          <TitleHistoryBadge
+                            history={titleHistory}
+                            ytVideoId={vod.yt_video_id}
+                            isMirrorOnly={isMirrorOnly}
+                          />
+                        )}
+                      </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
                         <span className="font-medium text-foreground/80">{vod.streamer}</span>
                         {vod.date_str && (
@@ -710,10 +835,10 @@ export default function App() {
                             <span className="tabular-nums">{vod.date_str}</span>
                           </>
                         )}
-                        {firstCat && (
+                        {catText && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="truncate">{firstCat}</span>
+                            <span className="truncate">{catText}</span>
                           </>
                         )}
                         {vod.is_blocked && !isMirrorOnly && (

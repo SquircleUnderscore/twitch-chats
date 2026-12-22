@@ -6,6 +6,13 @@ export interface StreamerInfo {
   default_visible?: boolean
 }
 
+export interface TitleHistoryEntry {
+  time: string
+  seconds: number
+  title: string
+  category?: string
+}
+
 export interface VodEntry {
   yt_video_id: string
   streamer: string
@@ -23,6 +30,7 @@ export interface VodEntry {
   mirrored_at: number | null
   chat_gh_url: string
   categories?: string[]
+  title_history?: TitleHistoryEntry[]
 }
 
 export interface CatalogData {
