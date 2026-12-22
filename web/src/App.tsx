@@ -5,8 +5,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Download,
   ExternalLink,
   Flag,
+  Info,
   Moon,
   MoreHorizontal,
   Search,
@@ -27,7 +29,9 @@ import { RequestDialog } from "@/components/RequestDialog"
 import { cn } from "@/lib/utils"
 import type { CatalogData, SortMode, StatusFilter, TitleHistoryEntry, VodEntry } from "@/types"
 
-const PER_PAGE = 30
+const PER_PAGE_OPTIONS = [15, 30, 50, 100] as const
+const STORAGE_PER_PAGE_KEY = "vod_per_page"
+const STORAGE_DISMISSED_ANNOUNCEMENT_KEY = "vod_dismissed_announcement"
 const STORAGE_REQUESTS_KEY = "vod_requested_ids"
 const STORAGE_THEME_KEY = "vod_theme"
 const TRANSFERIT_RETENTION_DAYS = 90
@@ -201,6 +205,22 @@ export default function App() {
   const [year, setYear] = useState("")
   const [sort, setSort] = useState<SortMode>("newest")
   const [page, setPage] = useState(1)
+  const [perPage, setPerPage] = useState<number>(() => {
+    try {
+      const saved = parseInt(localStorage.getItem(STORAGE_PER_PAGE_KEY) || "", 10)
+      if ((PER_PAGE_OPTIONS as readonly number[]).includes(saved)) return saved
+    } catch {
+      // ignore storage errors
+    }
+    return 30
+  })
+  const [dismissedAnnouncement, setDismissedAnnouncement] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_DISMISSED_ANNOUNCEMENT_KEY) || ""
+    } catch {
+      return ""
+    }
+  })
 
   const [streamerOpen, setStreamerOpen] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
@@ -354,12 +374,26 @@ export default function App() {
     return [...out].sort((a, b) => b.published_at - a.published_at)
   }, [scopedVods, query, status, category, year, sort])
 
-  const totalPages = Math.max(1, Math.ceil(filteredVods.length / PER_PAGE))
+  const totalPages = Math.max(1, Math.ceil(filteredVods.length / perPage))
   const safePage = Math.min(page, totalPages)
   const pageItems = useMemo(() => {
-    const start = (safePage - 1) * PER_PAGE
-    return filteredVods.slice(start, start + PER_PAGE)
-  }, [filteredVods, safePage])
+    const start = (safePage - 1) * perPage
+    return filteredVods.slice(start, start + perPage)
+  }, [filteredVods, safePage, perPage])
+
+  const announcementText = (catalog?.announcement || "").trim()
+  const showAnnouncement = Boolean(
+    announcementText && dismissedAnnouncement !== announcementText
+  )
+
+  function dismissAnnouncement() {
+    setDismissedAnnouncement(announcementText)
+    try {
+      localStorage.setItem(STORAGE_DISMISSED_ANNOUNCEMENT_KEY, announcementText)
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   const activeFilterCount =
     (status !== "all" ? 1 : 0) +
@@ -456,6 +490,24 @@ export default function App() {
 
       {/* Main */}
       <main className="mx-auto max-w-5xl px-4 py-5">
+        {showAnnouncement && (
+          <div className="mb-3 flex items-start justify-between gap-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            <div className="flex min-w-0 items-start gap-2">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="leading-relaxed">{announcementText}</span>
+            </div>
+            <button
+              type="button"
+              onClick={dismissAnnouncement}
+              aria-label="Fermer l'annonce"
+              title="Ne plus afficher"
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Single unified search bar with inline filters */}
         <div className="mb-4 flex h-10 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 focus-within:ring-1 focus-within:ring-ring">
           <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -900,14 +952,6 @@ export default function App() {
                       </Button>
                     )}
 
-                    {chatUrl && (
-                      <Button variant="outline" size="sm" className="font-normal" asChild>
-                        <a href={chatUrl} target="_blank" rel="noopener noreferrer">
-                          Chat
-                        </a>
-                      </Button>
-                    )}
-
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button
@@ -925,6 +969,14 @@ export default function App() {
                             <a href={ytUrl} target="_blank" rel="noopener noreferrer">
                               <ExternalLink className="h-3.5 w-3.5" />
                               Ouvrir sur YouTube
+                            </a>
+                          </DropdownMenuItem>
+                        )}
+                        {chatUrl && (
+                          <DropdownMenuItem asChild>
+                            <a href={chatUrl} target="_blank" rel="noopener noreferrer">
+                              <Download className="h-3.5 w-3.5" />
+                              Télécharger le chat
                             </a>
                           </DropdownMenuItem>
                         )}
@@ -953,10 +1005,35 @@ export default function App() {
         {/* Minimalist footer / pagination */}
         {catalog && filteredVods.length > 0 && (
           <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span className="tabular-nums">
-              {filteredVods.length.toLocaleString("fr-FR")}{" "}
-              {filteredVods.length > 1 ? "VODs" : "VOD"}
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="tabular-nums">
+                {filteredVods.length.toLocaleString("fr-FR")}{" "}
+                {filteredVods.length > 1 ? "VODs" : "VOD"}
+              </span>
+              <select
+                aria-label="Nombre de VODs par page"
+                value={perPage}
+                onChange={(e) => {
+                  const next = parseInt(e.target.value, 10)
+                  if ((PER_PAGE_OPTIONS as readonly number[]).includes(next)) {
+                    setPerPage(next)
+                    setPage(1)
+                    try {
+                      localStorage.setItem(STORAGE_PER_PAGE_KEY, String(next))
+                    } catch {
+                      // ignore storage errors
+                    }
+                  }
+                }}
+                className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                {PER_PAGE_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt} / page
+                  </option>
+                ))}
+              </select>
+            </div>
             {totalPages > 1 && (
               <div className="flex items-center gap-2">
                 <span className="tabular-nums">

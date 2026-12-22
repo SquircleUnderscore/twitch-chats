@@ -35,6 +35,7 @@ export interface VodEntry {
 
 export interface CatalogData {
   generated_at: string
+  announcement?: string
   general_playlist_url: string
   chat_repo_url: string
   streamers: StreamerInfo[]
