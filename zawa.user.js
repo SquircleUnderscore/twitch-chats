@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Zawa Chat Sync for YouTube
-// @version      2.1.0
+// @version      2.2.0
 // @description  Rajoute le chat Twitch au VOD communautaire
 // @author       R1 & SQR
 // @match        https://www.youtube.com/*
@@ -30,10 +30,12 @@
     '#tw-chat-panel.tw-mobile{width:calc(100% - 16px);margin:8px auto}',
     '#tw-chat-panel.tw-hidden,#tw-chat-panel .tw-hidden{display:none!important}',
     '#tw-chat-panel.tw-collapsed{min-height:0!important;height:auto!important}',
+    '#tw-chat-panel .tw-header-stack{display:flex;flex-direction:column;flex-shrink:0}',
     '#tw-chat-panel.tw-collapsed .tw-toolbar{border-bottom:none}',
-    '#tw-chat-panel.tw-collapsed .tw-subbar,#tw-chat-panel.tw-collapsed .tw-fallback-note,#tw-chat-panel.tw-collapsed .tw-messages{display:none!important}',
-    '#tw-chat-panel .tw-toolbar{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;background:#18181b;border-bottom:1px solid var(--tw-border);flex-shrink:0;gap:8px;cursor:pointer}',
+    '#tw-chat-panel.tw-collapsed .tw-subbar,#tw-chat-panel.tw-collapsed .tw-fallback-note,#tw-chat-panel.tw-collapsed .tw-messages,#tw-chat-panel.tw-collapsed .tw-scroll-pill{display:none!important}',
+    '#tw-chat-panel .tw-toolbar{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;background:#18181b;border-bottom:1px solid var(--tw-border);flex-shrink:0;gap:6px;cursor:pointer}',
     '#tw-chat-panel.tw-mobile .tw-toolbar{padding:8px 10px}',
+    '#tw-chat-panel .tw-drag-grip{display:none;align-items:center;color:#9b9ba6;flex-shrink:0;margin-right:2px}',
     '#tw-chat-panel .tw-toolbar-title{font-size:13px;font-weight:600;color:#efeff1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}',
     '#tw-chat-panel .tw-toolbar-actions{display:flex;align-items:center;gap:4px;flex-shrink:0;cursor:default}',
     '#tw-chat-panel .tw-toolbar-btn{background:#2f2f35;color:#efeff1;border:none;border-radius:4px;padding:4px 8px;cursor:pointer;font-size:11px;display:inline-flex;align-items:center;gap:4px;transition:background .15s;line-height:1}',
@@ -78,7 +80,68 @@
     '#tw-chat-panel .tw-body .tw-emote{vertical-align:middle;height:28px;width:auto;margin:-2px 0}',
     '#tw-chat-panel .tw-empty{padding:40px 20px;text-align:center;color:#777;font-size:13px}',
     '#tw-chat-panel .tw-more-btn{display:block;width:calc(100% - 20px);margin:8px 10px;padding:6px;background:#26262c;color:#efeff1;border:1px solid #3a3a3d;border-radius:4px;cursor:pointer;font-size:12px;text-align:center}',
-    '#tw-chat-panel .tw-more-btn:hover{background:#3a3a3d}'
+    '#tw-chat-panel .tw-more-btn:hover{background:#3a3a3d}',
+    '#tw-chat-panel .tw-scroll-pill{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);z-index:16;display:inline-flex;align-items:center;gap:6px;padding:6px 12px;max-width:calc(100% - 20px);background:rgba(24,24,27,.94);color:#efeff1;border:1px solid rgba(145,71,255,.75);border-radius:999px;font-size:12px;font-weight:600;line-height:1.2;cursor:pointer;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.6);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);transition:background .15s,border-color .15s,transform .15s;animation:twPillIn .15s ease-out}',
+    '#tw-chat-panel .tw-scroll-pill:hover{background:#9147ff;border-color:#a970ff;color:#fff}',
+    '#tw-chat-panel .tw-scroll-pill svg{flex-shrink:0}',
+    '#tw-chat-panel .tw-scroll-pill-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '@keyframes twPillIn{from{opacity:0;transform:translate(-50%,6px)}to{opacity:1;transform:translate(-50%,0)}}',
+    '#tw-chat-panel .tw-overlay-only{display:none!important}',
+    '#tw-chat-panel .tw-resize-handle,#tw-chat-panel .tw-resize-corner,#tw-chat-panel .tw-unlock-pill{display:none}',
+    '#tw-chat-panel.tw-overlay{--tw-msg-hover:rgba(255,255,255,.1);position:fixed!important;z-index:2147483640!important;margin:0!important;min-width:220px;min-height:140px;background:rgba(14,14,16,var(--tw-overlay-bg-alpha,0));border:1px solid transparent;border-radius:10px;box-shadow:none;transition:border-color .18s ease,box-shadow .18s ease}',
+    '#tw-chat-panel.tw-overlay .tw-overlay-only{display:inline-flex!important}',
+    '#tw-chat-panel.tw-overlay .tw-docked-only{display:none!important}',
+    '#tw-chat-panel.tw-overlay .tw-drag-grip{display:inline-flex}',
+    '#tw-chat-panel.tw-overlay:not(.tw-overlay-locked):hover,#tw-chat-panel.tw-overlay.tw-interacting,#tw-chat-panel.tw-overlay.tw-subbar-open,#tw-chat-panel.tw-overlay.tw-just-opened{border-color:rgba(255,255,255,.24);box-shadow:0 8px 28px rgba(0,0,0,.45)}',
+    '#tw-chat-panel.tw-overlay .tw-header-stack{position:absolute;top:0;left:0;right:0;z-index:15;opacity:0;pointer-events:none;transition:opacity .18s ease;background:rgba(20,20,24,.88);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid rgba(255,255,255,.12);border-radius:9px 9px 0 0}',
+    '#tw-chat-panel.tw-overlay:not(.tw-overlay-locked):hover .tw-header-stack,#tw-chat-panel.tw-overlay.tw-interacting .tw-header-stack,#tw-chat-panel.tw-overlay.tw-subbar-open .tw-header-stack,#tw-chat-panel.tw-overlay.tw-just-opened .tw-header-stack{opacity:1;pointer-events:auto}',
+    '#tw-chat-panel.tw-overlay .tw-toolbar{background:transparent;border-bottom:none;padding:6px 8px;cursor:grab}',
+    '#tw-chat-panel.tw-overlay.tw-dragging .tw-toolbar{cursor:grabbing}',
+    '#tw-chat-panel.tw-overlay .tw-toolbar-btn{padding:4px 6px;background:rgba(255,255,255,.12)}',
+    '#tw-chat-panel.tw-overlay .tw-toolbar-btn:hover{background:rgba(255,255,255,.22)}',
+    '#tw-chat-panel.tw-overlay .tw-toolbar-btn.active{background:#9147ff}',
+    '#tw-chat-panel.tw-overlay .tw-toolbar-btn .tw-btn-lbl{display:none}',
+    '#tw-chat-panel.tw-overlay .tw-subbar{background:rgba(16,16,20,.92);border-top:1px solid rgba(255,255,255,.08);border-bottom:none;padding:6px 8px}',
+    '#tw-chat-panel.tw-overlay .tw-fallback-note{background:rgba(24,24,30,.92);border-top:1px solid rgba(255,255,255,.08);border-bottom:none}',
+    '#tw-chat-panel .tw-overlay-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:7px 8px}',
+    '#tw-chat-panel .tw-ov-field{display:inline-flex;align-items:center;gap:5px;color:#d6d6de;font-size:11px;white-space:nowrap}',
+    '#tw-chat-panel .tw-ov-field input[type="range"]{width:64px;height:4px;accent-color:#9147ff;cursor:pointer;margin:0;padding:0;background:transparent;border:none;flex:none}',
+    '#tw-chat-panel .tw-ov-val{min-width:28px;color:#adadb8;font-variant-numeric:tabular-nums;font-size:10px;text-align:right}',
+    '#tw-chat-panel .tw-ov-check{display:inline-flex;align-items:center;gap:4px;color:#d6d6de;font-size:11px;cursor:pointer;white-space:nowrap}',
+    '#tw-chat-panel .tw-ov-check input[type="checkbox"]{accent-color:#9147ff;cursor:pointer;margin:0;flex:none}',
+    '#tw-chat-panel.tw-overlay .tw-messages{padding:34px 4px 8px;opacity:var(--tw-overlay-opacity,1)}',
+    '#tw-chat-panel.tw-overlay:not(:hover):not(.tw-subbar-open):not(.tw-searching):not(.tw-interacting) .tw-messages{-webkit-mask-image:linear-gradient(to bottom,transparent 0%,rgba(0,0,0,.7) 10%,#000 22%,#000 100%);mask-image:linear-gradient(to bottom,transparent 0%,rgba(0,0,0,.7) 10%,#000 22%,#000 100%)}',
+    '#tw-chat-panel.tw-overlay .tw-msg{padding:2px 8px;font-size:var(--tw-overlay-font-size,13px);line-height:1.42;color:#ffffff;font-weight:500;border-radius:4px}',
+    '#tw-chat-panel.tw-overlay .tw-msg.tw-anim{animation:twMsgInOverlay .18s ease-out}',
+    '@keyframes twMsgInOverlay{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}',
+    '#tw-chat-panel.tw-overlay .tw-name{font-weight:700}',
+    '#tw-chat-panel.tw-overlay .tw-body .tw-mention{color:#64d2ff}',
+    '#tw-chat-panel.tw-overlay .tw-body .tw-emote{height:calc(var(--tw-overlay-font-size,13px) * 2.1);width:auto}',
+    '#tw-chat-panel.tw-overlay .tw-badge-img{height:calc(var(--tw-overlay-font-size,13px) * 1.35);width:auto}',
+    '#tw-chat-panel.tw-overlay .tw-reply{background:rgba(0,0,0,.42);border-left-color:#a970ff;color:#e6e6ec}',
+    '#tw-chat-panel.tw-overlay .tw-reply-text{color:#cfcfd8}',
+    '#tw-chat-panel.tw-overlay .tw-empty{color:rgba(255,255,255,.78)}',
+    '#tw-chat-panel.tw-overlay.tw-overlay-shadow .tw-msg,#tw-chat-panel.tw-overlay.tw-overlay-shadow .tw-empty{text-shadow:-1px -1px 0 rgba(0,0,0,.88),1px -1px 0 rgba(0,0,0,.88),-1px 1px 0 rgba(0,0,0,.88),1px 1px 0 rgba(0,0,0,.88),0 1px 3px rgba(0,0,0,.95),0 0 7px rgba(0,0,0,.78)}',
+    '#tw-chat-panel.tw-overlay.tw-overlay-shadow .tw-body .tw-emote,#tw-chat-panel.tw-overlay.tw-overlay-shadow .tw-badge-img{filter:drop-shadow(0 1px 2px rgba(0,0,0,.95)) drop-shadow(0 0 1px rgba(0,0,0,.9))}',
+    '#tw-chat-panel.tw-overlay:not(.tw-overlay-locked) .tw-resize-handle{display:block;position:absolute;z-index:20;touch-action:none}',
+    '#tw-chat-panel.tw-overlay .tw-resize-n{top:0;left:10px;right:10px;height:6px;cursor:ns-resize}',
+    '#tw-chat-panel.tw-overlay .tw-resize-s{bottom:0;left:10px;right:10px;height:6px;cursor:ns-resize}',
+    '#tw-chat-panel.tw-overlay .tw-resize-e{top:10px;bottom:10px;right:0;width:6px;cursor:ew-resize}',
+    '#tw-chat-panel.tw-overlay .tw-resize-w{top:10px;bottom:10px;left:0;width:6px;cursor:ew-resize}',
+    '#tw-chat-panel.tw-overlay .tw-resize-ne{top:0;right:0;width:12px;height:12px;cursor:nesw-resize}',
+    '#tw-chat-panel.tw-overlay .tw-resize-nw{top:0;left:0;width:12px;height:12px;cursor:nwse-resize}',
+    '#tw-chat-panel.tw-overlay .tw-resize-se{bottom:0;right:0;width:14px;height:14px;cursor:nwse-resize}',
+    '#tw-chat-panel.tw-overlay .tw-resize-sw{bottom:0;left:0;width:12px;height:12px;cursor:nesw-resize}',
+    '#tw-chat-panel.tw-overlay:not(.tw-overlay-locked) .tw-resize-corner{display:flex;position:absolute;right:3px;bottom:3px;width:12px;height:12px;color:rgba(255,255,255,.7);pointer-events:none;opacity:0;transition:opacity .18s ease;z-index:19}',
+    '#tw-chat-panel.tw-overlay:not(.tw-overlay-locked):hover .tw-resize-corner,#tw-chat-panel.tw-overlay.tw-interacting .tw-resize-corner,#tw-chat-panel.tw-overlay.tw-just-opened .tw-resize-corner{opacity:.85}',
+    '#tw-chat-panel.tw-overlay.tw-overlay-locked{pointer-events:none!important;border-color:transparent!important;box-shadow:none!important}',
+    '#tw-chat-panel.tw-overlay.tw-overlay-locked .tw-header-stack,#tw-chat-panel.tw-overlay.tw-overlay-locked .tw-resize-handle,#tw-chat-panel.tw-overlay.tw-overlay-locked .tw-resize-corner{display:none!important}',
+    '#tw-chat-panel.tw-overlay.tw-overlay-locked .tw-unlock-pill{display:inline-flex;align-items:center;gap:4px;position:absolute;top:6px;right:6px;z-index:25;pointer-events:auto;background:rgba(20,20,24,.78);color:#efeff1;border:1px solid rgba(255,255,255,.18);border-radius:999px;padding:4px 8px;font-size:11px;cursor:pointer;opacity:.14;transition:opacity .18s ease,background .15s ease;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}',
+    '#tw-chat-panel.tw-overlay.tw-overlay-locked .tw-unlock-pill:hover{opacity:.96;background:#9147ff;border-color:#a970ff;color:#fff}',
+    '.ytp-button.tw-ytp-overlay-btn{display:inline-flex!important;align-items:center;justify-content:center;vertical-align:top;position:relative;opacity:.92;transition:opacity .15s}',
+    '.ytp-button.tw-ytp-overlay-btn:hover{opacity:1}',
+    '.ytp-button.tw-ytp-overlay-btn.tw-active{color:#b983ff}',
+    '.ytp-button.tw-ytp-overlay-btn.tw-active::after{content:"";position:absolute;bottom:7px;left:50%;transform:translateX(-50%);width:14px;height:2px;border-radius:2px;background:#a970ff}'
   ].join(''));
 
   // State
@@ -104,10 +167,33 @@
   let isCollapsed = false;
   let isSearchOpen = false;
   let isSyncOpen = false;
+  let isOverlaySettingsOpen = false;
   let searchQuery = '';
   let searchMatches = [];
   let searchRenderedCount = 0;
   let searchTimer = null;
+
+  // Auto-scroll / Twitch-style pause state
+  let isAutoScrollPaused = false;
+  let unreadCount = 0;
+  let lastKnownScrollTop = 0;
+  let isProgrammaticScroll = false;
+  let programmaticScrollTimer = null;
+
+  // Overlay / Floating Chat state (desktop)
+  let isOverlay = false;
+  let overlayManual = GM_getValue('overlayManual', false);
+  let overlayAutoTheater = GM_getValue('overlayAutoTheater', true);
+  let overlayBgAlpha = GM_getValue('overlayBgAlpha', 0);
+  let overlayOpacity = GM_getValue('overlayOpacity', 100);
+  let overlayFontSize = GM_getValue('overlayFontSize', 13);
+  let overlayShadow = GM_getValue('overlayShadow', true);
+  let overlayLocked = GM_getValue('overlayLocked', false);
+  let overlayRect = GM_getValue('overlayRect', null);
+  let overlayDismissedInTheater = false;
+  let lastTheaterState = false;
+  let playerOverlayBtn = null;
+  let justOpenedTimer = null;
 
   const CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
   const GQL_URL = 'https://gql.twitch.tv/gql';
@@ -404,6 +490,7 @@
       const targetSec = Math.max(0, msg._t + offsetMs / 1000);
       div.title = formatTime(targetSec) + ' – cliquer pour aller a ce moment';
       div.addEventListener('click', () => {
+        if (window.getSelection?.().toString().trim()) return;
         const video = document.querySelector('video');
         if (video) {
           video.currentTime = targetSec;
@@ -544,6 +631,7 @@
     searchMatches = [];
     searchRenderedCount = 0;
     if (panelEl) {
+      panelEl.classList.remove('tw-searching');
       const searchInput = panelEl.querySelector('#tw-search-input');
       const searchCount = panelEl.querySelector('#tw-search-count');
       if (searchInput) searchInput.value = '';
@@ -556,6 +644,7 @@
     allMessages = [];
     shownIndex = 0;
     lastVideoTime = -1;
+    setAutoScrollPaused(false);
     hideReplyTip();
     panelEl?.querySelector('.tw-fallback-note')?.classList.add('tw-hidden');
     resetSearchState();
@@ -589,14 +678,14 @@
     return rect.width > 150 && getComputedStyle(el).display !== 'none';
   }
 
-  function findInsertionPoint() {
+  function findInsertionPoint(allowHidden = false) {
     if (isMobile) {
       const meta = document.querySelector('ytm-slim-video-metadata-section-renderer');
-      if (isElementVisible(meta) && meta.parentElement) {
+      if ((allowHidden ? Boolean(meta) : isElementVisible(meta)) && meta.parentElement) {
         return { parent: meta.parentElement, before: meta.nextSibling };
       }
       const watchNext = document.querySelector('ytm-single-column-watch-next-results-renderer');
-      if (isElementVisible(watchNext)) {
+      if (allowHidden ? Boolean(watchNext) : isElementVisible(watchNext)) {
         return { parent: watchNext, before: watchNext.firstChild };
       }
       return null;
@@ -610,7 +699,7 @@
     ];
     for (const sel of selectors) {
       const el = document.querySelector(sel);
-      if (isElementVisible(el)) return { parent: el, before: el.firstChild };
+      if (allowHidden ? Boolean(el) : isElementVisible(el)) return { parent: el, before: el.firstChild };
     }
     return null;
   }
@@ -620,6 +709,7 @@
     if (!panelEl) return;
     if (isCollapsed) hideReplyTip();
     panelEl.classList.toggle('tw-collapsed', isCollapsed);
+    updateScrollPill();
     const toolbar = panelEl.querySelector('.tw-toolbar');
     if (toolbar) {
       toolbar.title = isCollapsed ? 'Cliquer pour ouvrir le chat' : 'Cliquer pour replier le chat';
@@ -633,6 +723,330 @@
     }
   }
 
+  function scrollToBottom(container = panelEl?.querySelector('.tw-messages')) {
+    if (!container) return;
+    isProgrammaticScroll = true;
+    container.scrollTop = container.scrollHeight;
+    lastKnownScrollTop = container.scrollTop;
+    if (programmaticScrollTimer) clearTimeout(programmaticScrollTimer);
+    programmaticScrollTimer = setTimeout(() => {
+      isProgrammaticScroll = false;
+      programmaticScrollTimer = null;
+      if (container) lastKnownScrollTop = container.scrollTop;
+    }, 60);
+  }
+
+  function updateScrollPill() {
+    const pill = panelEl?.querySelector('#tw-scroll-pill');
+    if (!pill) return;
+    const show = isAutoScrollPaused && !searchQuery && !isCollapsed && !overlayLocked;
+    pill.classList.toggle('tw-hidden', !show);
+    if (!show) return;
+    const lbl = pill.querySelector('.tw-scroll-pill-text');
+    if (lbl) {
+      if (unreadCount <= 0) {
+        lbl.textContent = 'Chat en pause \u00b7 Aller en bas';
+      } else if (unreadCount === 1) {
+        lbl.textContent = '1 nouveau message \u00b7 Aller en bas';
+      } else {
+        lbl.textContent = unreadCount + ' nouveaux messages \u00b7 Aller en bas';
+      }
+    }
+  }
+
+  function setAutoScrollPaused(paused) {
+    const next = Boolean(paused);
+    if (isAutoScrollPaused === next) {
+      updateScrollPill();
+      return;
+    }
+    isAutoScrollPaused = next;
+    if (!isAutoScrollPaused) {
+      unreadCount = 0;
+    }
+    updateScrollPill();
+  }
+
+  function resumeAutoScroll() {
+    setAutoScrollPaused(false);
+    const container = panelEl?.querySelector('.tw-messages');
+    if (!container) return;
+    while (container.childElementCount > 150) {
+      container.removeChild(container.firstElementChild);
+    }
+    scrollToBottom(container);
+  }
+
+  function stopYtKeyPropagation(el) {
+    for (const ev of ['keydown', 'keyup', 'keypress']) {
+      el.addEventListener(ev, (e) => e.stopPropagation());
+    }
+  }
+
+  function clampVal(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+
+  function isTheaterMode() {
+    if (isMobile) return false;
+    return Boolean(document.querySelector('ytd-watch-flexy[theater]'));
+  }
+
+  function getOverlayHost() {
+    return document.fullscreenElement || document.body;
+  }
+
+  function getDefaultOverlayRect() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const player = document.querySelector('#movie_player') || document.querySelector('video');
+    const pr = player ? player.getBoundingClientRect() : null;
+    if (pr && pr.width > 200 && pr.height > 150) {
+      const w = clampVal(Math.round(pr.width * 0.28), 260, Math.min(360, vw - 16));
+      const h = clampVal(Math.round(pr.height * 0.72), 200, Math.min(520, vh - 16));
+      const x = clampVal(Math.round(pr.right - w - 16), 8, Math.max(8, vw - w - 8));
+      const y = clampVal(Math.round(pr.top + 16), 8, Math.max(8, vh - h - 8));
+      return { x, y, w, h };
+    }
+    const w = Math.min(340, vw - 16);
+    const h = Math.min(420, vh - 16);
+    return {
+      x: Math.max(8, vw - w - 20),
+      y: Math.max(8, Math.round((vh - h) / 2)),
+      w,
+      h
+    };
+  }
+
+  function applyOverlayRect(rect, save = false) {
+    if (!panelEl || !isOverlay) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const w = clampVal(Math.round(rect.w), 220, Math.max(220, vw - 12));
+    const h = clampVal(Math.round(rect.h), 140, Math.max(140, vh - 12));
+    const x = clampVal(Math.round(rect.x), 0, Math.max(0, vw - w));
+    const y = clampVal(Math.round(rect.y), 0, Math.max(0, vh - h));
+    panelEl.style.left = x + 'px';
+    panelEl.style.top = y + 'px';
+    panelEl.style.width = w + 'px';
+    panelEl.style.height = h + 'px';
+    if (save) {
+      overlayRect = { x, y, w, h };
+      GM_setValue('overlayRect', overlayRect);
+    }
+  }
+
+  function clampOverlayToViewport() {
+    if (!panelEl || !isOverlay) return;
+    const base = overlayRect || getDefaultOverlayRect();
+    applyOverlayRect(base, false);
+  }
+
+  function applyOverlayVisuals() {
+    if (!panelEl) return;
+    panelEl.style.setProperty('--tw-overlay-bg-alpha', String(clampVal(overlayBgAlpha, 0, 85) / 100));
+    panelEl.style.setProperty('--tw-overlay-opacity', String(clampVal(overlayOpacity, 30, 100) / 100));
+    panelEl.style.setProperty('--tw-overlay-font-size', clampVal(overlayFontSize, 11, 20) + 'px');
+    panelEl.classList.toggle('tw-overlay-shadow', Boolean(overlayShadow));
+    panelEl.classList.toggle('tw-overlay-locked', Boolean(isOverlay && overlayLocked));
+    const lockBtn = panelEl.querySelector('#tw-overlay-lock-btn');
+    if (lockBtn) lockBtn.classList.toggle('active', Boolean(overlayLocked));
+  }
+
+  function updateSubbarOpenClass() {
+    if (!panelEl) return;
+    const anyOpen = isSearchOpen || isSyncOpen || (isOverlay && isOverlaySettingsOpen);
+    panelEl.classList.toggle('tw-subbar-open', anyOpen);
+  }
+
+  function preserveScrollReparent(panel, doMove) {
+    const msgs = panel.querySelector('.tw-messages');
+    const prevTop = msgs ? msgs.scrollTop : 0;
+    doMove();
+    if (msgs) {
+      if (!isAutoScrollPaused && !searchQuery) {
+        scrollToBottom(msgs);
+      } else {
+        msgs.scrollTop = prevTop;
+        lastKnownScrollTop = msgs.scrollTop;
+      }
+    }
+  }
+
+  function mountOverlayPanel() {
+    if (!panelEl || !isOverlay) return;
+    const host = getOverlayHost();
+    if (!host) return;
+    if (panelEl.parentElement !== host) {
+      preserveScrollReparent(panelEl, () => host.appendChild(panelEl));
+    }
+    clampOverlayToViewport();
+  }
+
+  function setOverlayLocked(locked) {
+    overlayLocked = Boolean(locked);
+    GM_setValue('overlayLocked', overlayLocked);
+    if (overlayLocked) {
+      hideReplyTip();
+      if (isAutoScrollPaused) resumeAutoScroll();
+      if (isOverlaySettingsOpen) {
+        isOverlaySettingsOpen = false;
+        panelEl?.querySelector('#tw-overlay-row')?.classList.add('tw-hidden');
+        panelEl?.querySelector('#tw-overlay-settings-btn')?.classList.remove('active');
+        updateSubbarOpenClass();
+      }
+    }
+    applyOverlayVisuals();
+    updateScrollPill();
+  }
+
+  function updateOverlayButtonsState() {
+    const dockBtn = panelEl?.querySelector('#tw-overlay-dock-btn');
+    if (dockBtn) dockBtn.classList.toggle('active', isOverlay);
+    if (playerOverlayBtn) {
+      playerOverlayBtn.classList.toggle('tw-active', isOverlay);
+      playerOverlayBtn.title = isOverlay
+        ? 'Ancrer le chat Twitch (quitter l\'overlay)'
+        : 'Detacher le chat Twitch en overlay sur la video';
+      playerOverlayBtn.setAttribute('aria-label', playerOverlayBtn.title);
+    }
+  }
+
+  function setOverlay(enabled, opts = {}) {
+    if (isMobile) return;
+    const next = Boolean(enabled);
+    const manual = Boolean(opts.manual);
+
+    if (manual) {
+      if (next) {
+        overlayDismissedInTheater = false;
+        if (!isTheaterMode()) {
+          overlayManual = true;
+          GM_setValue('overlayManual', true);
+        }
+      } else {
+        overlayManual = false;
+        GM_setValue('overlayManual', false);
+        if (isTheaterMode()) overlayDismissedInTheater = true;
+      }
+    }
+
+    if (isOverlay === next && panelEl) {
+      if (isOverlay) mountOverlayPanel();
+      updateOverlayButtonsState();
+      return;
+    }
+
+    isOverlay = next;
+    const panel = buildPanel();
+    hideReplyTip();
+
+    if (isOverlay) {
+      if (isCollapsed) setCollapsed(false);
+      panel.classList.add('tw-overlay');
+      const toolbar = panel.querySelector('.tw-toolbar');
+      if (toolbar) toolbar.title = 'Glisser pour deplacer le chat';
+      applyOverlayVisuals();
+      mountOverlayPanel();
+      applyOverlayRect(overlayRect || getDefaultOverlayRect(), false);
+      if (!isAutoScrollPaused && !searchQuery) scrollToBottom();
+      if (!overlayLocked) {
+        if (justOpenedTimer) clearTimeout(justOpenedTimer);
+        panel.classList.add('tw-just-opened');
+        justOpenedTimer = setTimeout(() => {
+          panel.classList.remove('tw-just-opened');
+          justOpenedTimer = null;
+        }, 2000);
+      }
+    } else {
+      if (justOpenedTimer) {
+        clearTimeout(justOpenedTimer);
+        justOpenedTimer = null;
+      }
+      panel.classList.remove('tw-overlay', 'tw-overlay-locked', 'tw-interacting', 'tw-dragging', 'tw-just-opened');
+      panel.style.left = '';
+      panel.style.top = '';
+      panel.style.width = '';
+      panel.style.height = '';
+      if (isOverlaySettingsOpen) {
+        isOverlaySettingsOpen = false;
+        panel.querySelector('#tw-overlay-row')?.classList.add('tw-hidden');
+        panel.querySelector('#tw-overlay-settings-btn')?.classList.remove('active');
+      }
+      const toolbar = panel.querySelector('.tw-toolbar');
+      if (toolbar) toolbar.title = isCollapsed ? 'Cliquer pour ouvrir le chat' : 'Cliquer pour replier le chat';
+      const point = findInsertionPoint(false) || findInsertionPoint(true);
+      if (point) {
+        preserveScrollReparent(panel, () => point.parent.insertBefore(panel, point.before));
+      }
+      panelHeight = 0;
+      resizePanelToVideo();
+      if (!isAutoScrollPaused && !searchQuery) scrollToBottom();
+    }
+
+    updateSubbarOpenClass();
+    updateOverlayButtonsState();
+    updateScrollPill();
+  }
+
+  function syncPlayerOverlayBtn() {
+    if (isMobile) return;
+    if (!panelAllowed) {
+      if (playerOverlayBtn) {
+        playerOverlayBtn.remove();
+        playerOverlayBtn = null;
+      }
+      return;
+    }
+    const rightControls = document.querySelector('#movie_player .ytp-right-controls');
+    if (!rightControls) return;
+
+    if (!playerOverlayBtn) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ytp-button tw-ytp-overlay-btn';
+      btn.id = 'tw-ytp-overlay-btn';
+      btn.appendChild(createSvg('M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V6h16v12zm-2-9h-6v7h6V9zm-2 5h-2v-3h2v3z', 22));
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setOverlay(!isOverlay, { manual: true });
+      });
+      playerOverlayBtn = btn;
+    }
+
+    if (!playerOverlayBtn.isConnected || !rightControls.contains(playerOverlayBtn)) {
+      const sizeBtn = rightControls.querySelector('.ytp-size-button');
+      if (sizeBtn && sizeBtn.parentElement) {
+        sizeBtn.parentElement.insertBefore(playerOverlayBtn, sizeBtn);
+      } else {
+        rightControls.insertBefore(playerOverlayBtn, rightControls.firstChild);
+      }
+    }
+    updateOverlayButtonsState();
+  }
+
+  function checkTheaterMode(initial = false) {
+    if (isMobile || !panelAllowed) return;
+    const theater = isTheaterMode();
+    if (theater !== lastTheaterState || initial) {
+      const wasTheater = lastTheaterState;
+      lastTheaterState = theater;
+      if (theater) {
+        if (!wasTheater) overlayDismissedInTheater = false;
+        if ((overlayAutoTheater && !overlayDismissedInTheater) || overlayManual) {
+          if (!isOverlay) setOverlay(true, { manual: false });
+        }
+      } else {
+        overlayDismissedInTheater = false;
+        if (overlayManual) {
+          if (!isOverlay) setOverlay(true, { manual: false });
+        } else if (isOverlay && wasTheater) {
+          setOverlay(false, { manual: false });
+        }
+      }
+    }
+  }
+
   function buildPanel() {
     if (panelEl) return panelEl;
 
@@ -640,9 +1054,17 @@
     panel.id = 'tw-chat-panel';
     if (isMobile) panel.classList.add('tw-mobile');
 
+    const headerStack = document.createElement('div');
+    headerStack.className = 'tw-header-stack';
+
     const toolbar = document.createElement('div');
     toolbar.className = 'tw-toolbar';
     toolbar.title = 'Cliquer pour replier le chat';
+
+    const dragGrip = document.createElement('span');
+    dragGrip.className = 'tw-drag-grip';
+    dragGrip.appendChild(createSvg('M11 18c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm-2-8c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0-6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm6 4c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z', 14));
+    toolbar.appendChild(dragGrip);
 
     const title = document.createElement('span');
     title.className = 'tw-toolbar-title';
@@ -652,12 +1074,46 @@
     const actions = document.createElement('div');
     actions.className = 'tw-toolbar-actions';
 
+    let overlaySettingsBtn = null;
+    let overlayLockBtn = null;
+    let overlayRow = null;
+
+    if (!isMobile) {
+      const overlayFloatBtn = document.createElement('button');
+      overlayFloatBtn.className = 'tw-toolbar-btn tw-docked-only';
+      overlayFloatBtn.id = 'tw-overlay-float-btn';
+      overlayFloatBtn.title = 'Detacher le chat en overlay transparent sur la video';
+      overlayFloatBtn.appendChild(createSvg('M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z', 13));
+      const ovLbl = document.createElement('span');
+      ovLbl.className = 'tw-btn-lbl';
+      ovLbl.textContent = 'Overlay';
+      overlayFloatBtn.appendChild(ovLbl);
+      overlayFloatBtn.addEventListener('click', () => setOverlay(true, { manual: true }));
+      actions.appendChild(overlayFloatBtn);
+
+      overlaySettingsBtn = document.createElement('button');
+      overlaySettingsBtn.className = 'tw-toolbar-btn tw-overlay-only';
+      overlaySettingsBtn.id = 'tw-overlay-settings-btn';
+      overlaySettingsBtn.title = 'Apparence de l\'overlay (transparence, taille, ombre)';
+      overlaySettingsBtn.appendChild(createSvg('M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z', 13));
+      actions.appendChild(overlaySettingsBtn);
+
+      overlayLockBtn = document.createElement('button');
+      overlayLockBtn.className = 'tw-toolbar-btn tw-overlay-only';
+      overlayLockBtn.id = 'tw-overlay-lock-btn';
+      overlayLockBtn.title = 'Verrouiller l\'overlay (clics traversants sur la video)';
+      overlayLockBtn.appendChild(createSvg('M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z', 13));
+      overlayLockBtn.addEventListener('click', () => setOverlayLocked(!overlayLocked));
+      actions.appendChild(overlayLockBtn);
+    }
+
     const syncToggleBtn = document.createElement('button');
     syncToggleBtn.className = 'tw-toolbar-btn';
     syncToggleBtn.id = 'tw-sync-toggle-btn';
     syncToggleBtn.title = 'Synchronisation / Decalage';
     syncToggleBtn.appendChild(createSvg('M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z', 13));
     const syncLbl = document.createElement('span');
+    syncLbl.className = 'tw-btn-lbl';
     syncLbl.textContent = 'Sync';
     syncToggleBtn.appendChild(syncLbl);
     actions.appendChild(syncToggleBtn);
@@ -669,6 +1125,16 @@
     searchToggleBtn.appendChild(createSvg('M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z', 13));
     actions.appendChild(searchToggleBtn);
 
+    if (!isMobile) {
+      const overlayDockBtn = document.createElement('button');
+      overlayDockBtn.className = 'tw-toolbar-btn tw-overlay-only';
+      overlayDockBtn.id = 'tw-overlay-dock-btn';
+      overlayDockBtn.title = 'Ancrer le chat (revenir a la position normale)';
+      overlayDockBtn.appendChild(createSvg('M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 14H5V5h7v12zm7 0h-5V5h5v12z', 13));
+      overlayDockBtn.addEventListener('click', () => setOverlay(false, { manual: true }));
+      actions.appendChild(overlayDockBtn);
+    }
+
     toolbar.appendChild(actions);
 
     const searchRow = document.createElement('div');
@@ -679,6 +1145,7 @@
     searchInput.type = 'text';
     searchInput.id = 'tw-search-input';
     searchInput.placeholder = 'Rechercher dans tout le chat (pseudo ou texte)...';
+    stopYtKeyPropagation(searchInput);
     searchRow.appendChild(searchInput);
 
     const searchCount = document.createElement('span');
@@ -709,12 +1176,96 @@
     offsetInput.type = 'number';
     offsetInput.id = 'tw-offset-input';
     offsetInput.value = offsetMs;
+    stopYtKeyPropagation(offsetInput);
     syncRow.appendChild(offsetInput);
 
     const nudgePlusBtn = document.createElement('button');
     nudgePlusBtn.className = 'tw-subbar-btn';
     nudgePlusBtn.textContent = '+1s';
     syncRow.appendChild(nudgePlusBtn);
+
+    if (!isMobile) {
+      overlayRow = document.createElement('div');
+      overlayRow.className = 'tw-subbar tw-overlay-controls tw-hidden';
+      overlayRow.id = 'tw-overlay-row';
+
+      const makeSlider = (label, min, max, value, unit, onChange) => {
+        const wrap = document.createElement('label');
+        wrap.className = 'tw-ov-field';
+        const txt = document.createElement('span');
+        txt.textContent = label;
+        const input = document.createElement('input');
+        input.type = 'range';
+        input.min = String(min);
+        input.max = String(max);
+        input.value = String(value);
+        const valSpan = document.createElement('span');
+        valSpan.className = 'tw-ov-val';
+        valSpan.textContent = value + unit;
+        input.addEventListener('input', () => {
+          const n = parseInt(input.value, 10);
+          valSpan.textContent = n + unit;
+          onChange(n);
+        });
+        wrap.appendChild(txt);
+        wrap.appendChild(input);
+        wrap.appendChild(valSpan);
+        return wrap;
+      };
+
+      overlayRow.appendChild(makeSlider('Fond', 0, 85, overlayBgAlpha, '%', (n) => {
+        overlayBgAlpha = n;
+        GM_setValue('overlayBgAlpha', n);
+        applyOverlayVisuals();
+      }));
+
+      overlayRow.appendChild(makeSlider('Opacite', 30, 100, overlayOpacity, '%', (n) => {
+        overlayOpacity = n;
+        GM_setValue('overlayOpacity', n);
+        applyOverlayVisuals();
+      }));
+
+      overlayRow.appendChild(makeSlider('Taille', 11, 20, overlayFontSize, 'px', (n) => {
+        overlayFontSize = n;
+        GM_setValue('overlayFontSize', n);
+        applyOverlayVisuals();
+        if (!isAutoScrollPaused && !searchQuery) scrollToBottom();
+      }));
+
+      const makeCheck = (label, checked, titleText, onChange) => {
+        const lbl = document.createElement('label');
+        lbl.className = 'tw-ov-check';
+        lbl.title = titleText;
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = Boolean(checked);
+        cb.addEventListener('change', () => onChange(cb.checked));
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(label));
+        return lbl;
+      };
+
+      overlayRow.appendChild(makeCheck('Contour', overlayShadow, 'Ajouter une ombre / contour noir autour du texte pour la lisibilite', (v) => {
+        overlayShadow = v;
+        GM_setValue('overlayShadow', v);
+        applyOverlayVisuals();
+      }));
+
+      overlayRow.appendChild(makeCheck('Auto theatre', overlayAutoTheater, 'Passer automatiquement en overlay quand la video est en mode theatre', (v) => {
+        overlayAutoTheater = v;
+        GM_setValue('overlayAutoTheater', v);
+      }));
+
+      const resetPosBtn = document.createElement('button');
+      resetPosBtn.className = 'tw-subbar-btn';
+      resetPosBtn.textContent = 'Replacer';
+      resetPosBtn.title = 'Replacer le chat sur le bord droit du lecteur video';
+      resetPosBtn.addEventListener('click', () => {
+        const def = getDefaultOverlayRect();
+        applyOverlayRect(def, true);
+      });
+      overlayRow.appendChild(resetPosBtn);
+    }
 
     const fallbackNote = document.createElement('div');
     fallbackNote.className = 'tw-fallback-note tw-hidden';
@@ -729,6 +1280,12 @@
     fallbackCloseBtn.addEventListener('click', () => fallbackNote.classList.add('tw-hidden'));
     fallbackNote.appendChild(fallbackCloseBtn);
 
+    headerStack.appendChild(toolbar);
+    headerStack.appendChild(searchRow);
+    headerStack.appendChild(syncRow);
+    if (overlayRow) headerStack.appendChild(overlayRow);
+    headerStack.appendChild(fallbackNote);
+
     const msgs = document.createElement('div');
     msgs.className = 'tw-messages';
 
@@ -740,19 +1297,198 @@
     const replyTip = document.createElement('div');
     replyTip.className = 'tw-reply-tip tw-hidden';
 
-    panel.appendChild(toolbar);
-    panel.appendChild(searchRow);
-    panel.appendChild(syncRow);
-    panel.appendChild(fallbackNote);
+    const scrollPill = document.createElement('button');
+    scrollPill.type = 'button';
+    scrollPill.className = 'tw-scroll-pill tw-hidden';
+    scrollPill.id = 'tw-scroll-pill';
+    scrollPill.title = 'Vous n\'etes pas au dernier message – cliquer pour revenir tout en bas';
+    scrollPill.appendChild(createSvg('M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8 8-8z', 13));
+    const scrollPillText = document.createElement('span');
+    scrollPillText.className = 'tw-scroll-pill-text';
+    scrollPillText.textContent = 'Chat en pause \u00b7 Aller en bas';
+    scrollPill.appendChild(scrollPillText);
+    scrollPill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      resumeAutoScroll();
+    });
+
+    panel.appendChild(headerStack);
     panel.appendChild(msgs);
+    panel.appendChild(scrollPill);
     panel.appendChild(replyTip);
+
+    if (!isMobile) {
+      for (const dir of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
+        const h = document.createElement('div');
+        h.className = 'tw-resize-handle tw-resize-' + dir;
+        h.dataset.dir = dir;
+        h.addEventListener('pointerdown', (e) => {
+          if (!isOverlay || overlayLocked || e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          hideReplyTip();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const orig = panel.getBoundingClientRect();
+          panel.classList.add('tw-interacting');
+
+          const onMove = (ev) => {
+            const dx = ev.clientX - startX;
+            const dy = ev.clientY - startY;
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            const minW = 220;
+            const minH = 140;
+            let left = orig.left;
+            let top = orig.top;
+            let width = orig.width;
+            let height = orig.height;
+
+            if (dir.includes('e')) {
+              width = clampVal(orig.width + dx, minW, vw - orig.left);
+            }
+            if (dir.includes('w')) {
+              const newLeft = clampVal(orig.left + dx, 0, orig.right - minW);
+              width = orig.right - newLeft;
+              left = newLeft;
+            }
+            if (dir.includes('s')) {
+              height = clampVal(orig.height + dy, minH, vh - orig.top);
+            }
+            if (dir.includes('n')) {
+              const newTop = clampVal(orig.top + dy, 0, orig.bottom - minH);
+              height = orig.bottom - newTop;
+              top = newTop;
+            }
+
+            panel.style.left = Math.round(left) + 'px';
+            panel.style.top = Math.round(top) + 'px';
+            panel.style.width = Math.round(width) + 'px';
+            panel.style.height = Math.round(height) + 'px';
+          };
+
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            panel.classList.remove('tw-interacting');
+            const finalRect = panel.getBoundingClientRect();
+            applyOverlayRect({ x: finalRect.left, y: finalRect.top, w: finalRect.width, h: finalRect.height }, true);
+            if (!isAutoScrollPaused && !searchQuery) scrollToBottom(msgs);
+          };
+
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+        });
+        panel.appendChild(h);
+      }
+
+      const cornerGrip = document.createElement('div');
+      cornerGrip.className = 'tw-resize-corner';
+      cornerGrip.appendChild(createSvg('M22 22H20V20H22V22ZM22 18H20V16H22V18ZM18 22H16V20H18V22ZM18 18H16V16H18V18ZM14 22H12V20H14V22ZM22 14H20V12H22V14Z', 12));
+      panel.appendChild(cornerGrip);
+
+      const unlockPill = document.createElement('button');
+      unlockPill.type = 'button';
+      unlockPill.className = 'tw-unlock-pill';
+      unlockPill.title = 'Deverrouiller le chat overlay';
+      unlockPill.appendChild(createSvg('M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h1.9c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z', 12));
+      const unlockTxt = document.createElement('span');
+      unlockTxt.textContent = 'Deverrouiller';
+      unlockPill.appendChild(unlockTxt);
+      unlockPill.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setOverlayLocked(false);
+      });
+      panel.appendChild(unlockPill);
+
+      toolbar.addEventListener('pointerdown', (e) => {
+        if (!isOverlay || overlayLocked || e.button !== 0) return;
+        if (e.target.closest('.tw-toolbar-actions')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        hideReplyTip();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const orig = panel.getBoundingClientRect();
+        let moved = false;
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          const dy = ev.clientY - startY;
+          if (!moved && Math.hypot(dx, dy) > 3) {
+            moved = true;
+            panel.classList.add('tw-interacting', 'tw-dragging');
+          }
+          if (!moved) return;
+          const nx = clampVal(orig.left + dx, 0, Math.max(0, window.innerWidth - orig.width));
+          const ny = clampVal(orig.top + dy, 0, Math.max(0, window.innerHeight - orig.height));
+          panel.style.left = Math.round(nx) + 'px';
+          panel.style.top = Math.round(ny) + 'px';
+        };
+
+        const onUp = () => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          panel.classList.remove('tw-interacting', 'tw-dragging');
+          if (moved) {
+            const finalRect = panel.getBoundingClientRect();
+            applyOverlayRect({ x: finalRect.left, y: finalRect.top, w: finalRect.width, h: finalRect.height }, true);
+          }
+        };
+
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      });
+
+      overlaySettingsBtn.addEventListener('click', () => {
+        isOverlaySettingsOpen = !isOverlaySettingsOpen;
+        overlayRow.classList.toggle('tw-hidden', !isOverlaySettingsOpen);
+        overlaySettingsBtn.classList.toggle('active', isOverlaySettingsOpen);
+        updateSubbarOpenClass();
+      });
+    }
 
     if (!panelAllowed) panel.classList.add('tw-hidden');
 
-    msgs.addEventListener('scroll', hideReplyTip, { passive: true });
+    msgs.addEventListener('wheel', (e) => {
+      if (e.deltaY < 0) isProgrammaticScroll = false;
+    }, { passive: true });
+
+    msgs.addEventListener('touchstart', () => {
+      isProgrammaticScroll = false;
+    }, { passive: true });
+
+    msgs.addEventListener('scroll', () => {
+      hideReplyTip();
+      if (searchQuery || !chatData) return;
+      const curTop = msgs.scrollTop;
+      const distFromBottom = msgs.scrollHeight - curTop - msgs.clientHeight;
+
+      if (isAutoScrollPaused) {
+        if (distFromBottom <= 24) {
+          resumeAutoScroll();
+        }
+      } else if (!isProgrammaticScroll) {
+        if (curTop < lastKnownScrollTop && distFromBottom > 32) {
+          setAutoScrollPaused(true);
+        }
+      }
+      lastKnownScrollTop = curTop;
+    }, { passive: true });
+
+    msgs.addEventListener('load', (e) => {
+      if (e.target?.tagName === 'IMG' && !isAutoScrollPaused && !searchQuery) {
+        scrollToBottom(msgs);
+      }
+    }, true);
 
     toolbar.addEventListener('click', (e) => {
       if (e.target.closest('.tw-toolbar-actions')) return;
+      if (isOverlay) return;
       setCollapsed(!isCollapsed);
     });
 
@@ -760,6 +1496,7 @@
       isSearchOpen = !isSearchOpen;
       searchRow.classList.toggle('tw-hidden', !isSearchOpen);
       searchToggleBtn.classList.toggle('active', isSearchOpen);
+      updateSubbarOpenClass();
       if (isSearchOpen) {
         if (isCollapsed) setCollapsed(false);
         searchInput.focus();
@@ -777,6 +1514,7 @@
       isSearchOpen = false;
       searchRow.classList.add('tw-hidden');
       searchToggleBtn.classList.remove('active');
+      updateSubbarOpenClass();
       exitSearchMode();
     });
 
@@ -784,6 +1522,7 @@
       isSyncOpen = !isSyncOpen;
       syncRow.classList.toggle('tw-hidden', !isSyncOpen);
       syncToggleBtn.classList.toggle('active', isSyncOpen);
+      updateSubbarOpenClass();
       if (isSyncOpen && isCollapsed) setCollapsed(false);
     });
 
@@ -814,19 +1553,28 @@
     nudgePlusBtn.addEventListener('click', () => saveOffset((parseInt(offsetInput.value, 10) || 0) + 1000, true));
 
     panelEl = panel;
+    applyOverlayVisuals();
     return panel;
   }
 
   function injectPanel() {
     try {
+      const panel = buildPanel();
+      if (isOverlay && !isMobile) {
+        mountOverlayPanel();
+        panel.classList.toggle('tw-hidden', !panelAllowed);
+        syncPlayerOverlayBtn();
+        return true;
+      }
+
       const point = findInsertionPoint();
       if (!point) return false;
 
-      const panel = buildPanel();
       if (panel.parentElement !== point.parent || (point.before && point.before !== panel && panel.nextSibling !== point.before)) {
-        point.parent.insertBefore(panel, point.before);
+        preserveScrollReparent(panel, () => point.parent.insertBefore(panel, point.before));
       }
       panel.classList.toggle('tw-hidden', !panelAllowed);
+      syncPlayerOverlayBtn();
       return true;
     } catch (e) {
       console.error('[TwChat] injectPanel error:', e);
@@ -838,7 +1586,9 @@
   function performSearch(rawQuery) {
     const q = (rawQuery || '').trim().toLowerCase();
     searchQuery = q;
+    panelEl?.classList.toggle('tw-searching', Boolean(q));
     hideReplyTip();
+    updateScrollPill();
 
     const searchCount = panelEl?.querySelector('#tw-search-count');
     if (!q) {
@@ -1351,7 +2101,7 @@
     }
 
     const mine = isMyChannel(videoId);
-    if (mine === null || !findInsertionPoint()) {
+    if (mine === null || (!isOverlay && !document.fullscreenElement && !findInsertionPoint())) {
       if (attempts > 0) {
         detectTimer = setTimeout(() => runAutoDetect(videoId, attempts - 1), 400);
       }
@@ -1361,11 +2111,13 @@
     if (!mine) {
       panelAllowed = false;
       panelEl?.classList.add('tw-hidden');
+      syncPlayerOverlayBtn();
       return;
     }
 
     panelAllowed = true;
     injectPanel();
+    checkTheaterMode(true);
 
     if (fetchedForVideoId === videoId) return;
 
@@ -1431,7 +2183,8 @@
       }
       container.appendChild(frag);
       shownIndex = endIdx;
-      container.scrollTop = container.scrollHeight;
+      setAutoScrollPaused(false);
+      scrollToBottom(container);
       return;
     }
 
@@ -1453,13 +2206,14 @@
         container.appendChild(frag);
       }
       shownIndex = endIdx;
-      container.scrollTop = container.scrollHeight;
+      setAutoScrollPaused(false);
+      scrollToBottom(container);
       return;
     }
 
     if (endIdx > shownIndex) {
-      const wasNearBottom = (container.scrollHeight - container.scrollTop - container.clientHeight) < 60;
-      const shouldAnimate = (endIdx - shownIndex) <= 6;
+      const addedCount = endIdx - shownIndex;
+      const shouldAnimate = addedCount <= 6;
 
       if (container.firstElementChild?.classList.contains('tw-empty')) {
         container.textContent = '';
@@ -1472,18 +2226,31 @@
       container.appendChild(frag);
       shownIndex = endIdx;
 
-      while (container.childElementCount > 150) {
-        container.removeChild(container.firstElementChild);
-      }
-
-      if (wasNearBottom) {
-        container.scrollTop = container.scrollHeight;
+      if (!isAutoScrollPaused) {
+        isProgrammaticScroll = true;
+        while (container.childElementCount > 150) {
+          container.removeChild(container.firstElementChild);
+        }
+        scrollToBottom(container);
+      } else {
+        unreadCount += addedCount;
+        while (container.childElementCount > 400) {
+          const first = container.firstElementChild;
+          const h = first.offsetHeight || 0;
+          container.removeChild(first);
+          if (h > 0) {
+            isProgrammaticScroll = true;
+            container.scrollTop = Math.max(0, container.scrollTop - h);
+            lastKnownScrollTop = container.scrollTop;
+          }
+        }
+        updateScrollPill();
       }
     }
   }
 
   function resizePanelToVideo() {
-    if (!panelEl || panelEl.classList.contains('tw-hidden') || isCollapsed) return;
+    if (!panelEl || panelEl.classList.contains('tw-hidden') || isCollapsed || isOverlay) return;
     const el = document.querySelector('#movie_player') || document.querySelector('video');
     if (!el || el.clientHeight < 50) return;
 
@@ -1498,6 +2265,7 @@
     if (h > 100 && Math.abs(h - panelHeight) > 4) {
       panelHeight = h;
       panelEl.style.height = h + 'px';
+      if (!isAutoScrollPaused && !searchQuery) scrollToBottom();
     }
   }
 
@@ -1506,8 +2274,12 @@
       handleNavigation();
     }
 
-    if (panelAllowed && (!panelEl || !panelEl.isConnected)) {
-      injectPanel();
+    if (panelAllowed) {
+      if (!panelEl || !panelEl.isConnected) {
+        injectPanel();
+      }
+      syncPlayerOverlayBtn();
+      checkTheaterMode(false);
     }
 
     if (panelEl && !panelEl.classList.contains('tw-hidden') && !isCollapsed) {
@@ -1537,12 +2309,14 @@
       currentVideoId = null;
       fetchedForVideoId = null;
       panelAllowed = false;
+      overlayDismissedInTheater = false;
       if (detectTimer) {
         clearTimeout(detectTimer);
         detectTimer = null;
       }
       clearChat();
       panelEl?.classList.add('tw-hidden');
+      syncPlayerOverlayBtn();
       return;
     }
 
@@ -1553,12 +2327,14 @@
       currentVideoId = vid;
       fetchedForVideoId = null;
       panelAllowed = false;
+      overlayDismissedInTheater = false;
       if (detectTimer) {
         clearTimeout(detectTimer);
         detectTimer = null;
       }
       clearChat('En attente du chat...');
       panelEl?.classList.add('tw-hidden');
+      syncPlayerOverlayBtn();
       runAutoDetect(vid);
     } else if (panelAllowed) {
       injectPanel();
@@ -1581,8 +2357,19 @@
   window.addEventListener('state-navigateend', onNavEvent);
   window.addEventListener('popstate', () => setTimeout(handleNavigation, 200));
 
+  document.addEventListener('fullscreenchange', () => {
+    if (panelAllowed && isOverlay) {
+      mountOverlayPanel();
+    }
+  });
+
   window.addEventListener('resize', () => {
-    if (panelAllowed) injectPanel();
+    if (!panelAllowed) return;
+    if (isOverlay) {
+      clampOverlayToViewport();
+    } else {
+      injectPanel();
+    }
   });
 
   // Init
